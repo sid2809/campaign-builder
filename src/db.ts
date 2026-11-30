@@ -99,6 +99,7 @@ CREATE TABLE IF NOT EXISTS ops (
   run_id INTEGER
 );
 ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS requested TEXT;
+ALTER TABLE articles ADD COLUMN IF NOT EXISTS paths JSONB;
 CREATE INDEX IF NOT EXISTS ops_ts ON ops (ts);
 CREATE INDEX IF NOT EXISTS articles_campaign ON articles (run_id, campaign);
 `;
@@ -122,6 +123,7 @@ export interface ArticleRow {
   batch_id: string | null;
   headlines: string[] | null;
   descriptions: string[] | null;
+  paths: string[] | null; // display path parts written with the copy (0 to 2); null for ads from before paths existed
   copy_error: string | null;
   ad_status: 'pending' | 'uploaded' | 'error' | 'skipped';
   ad_id: string | null;
@@ -439,19 +441,22 @@ export class RunDb {
     const row = await this.article(url);
     if (!row || row.copy_status !== 'pending') return;
     const attempts = row.copy_attempts + 1;
-    const previous: AdCopy | undefined = row.headlines ? { headlines: row.headlines, descriptions: row.descriptions ?? [] } : undefined;
+    const previous: AdCopy | undefined = row.headlines ? { headlines: row.headlines, descriptions: row.descriptions ?? [], paths: row.paths ?? [] } : undefined;
     const size = (c: AdCopy) => c.headlines.length + c.descriptions.length;
     const best = copy && (!previous || size(copy) > size(previous)) ? copy : previous;
     let status: ArticleRow['copy_status'] = 'pending';
     if (best && isComplete(best)) status = 'done';
     else if (attempts >= maxAttempts) status = best && isUsable(best) ? 'done' : 'failed';
-    await this.changed('UPDATE articles SET copy_attempts = $3, batch_id = NULL, copy_status = $4, headlines = $5, descriptions = $6, copy_error = $7 WHERE run_id = $1 AND url = $2', [
+    // The path parts of the best copy; if that answer had none, the ones from the other answer.
+    const paths = best?.paths?.length ? best.paths : (copy?.paths?.length ? copy.paths : previous?.paths) ?? [];
+    await this.changed('UPDATE articles SET copy_attempts = $3, batch_id = NULL, copy_status = $4, headlines = $5, descriptions = $6, copy_error = $7, paths = $8 WHERE run_id = $1 AND url = $2', [
       url,
       attempts,
       status,
       best ? JSON.stringify(best.headlines) : null,
       best ? JSON.stringify(best.descriptions) : null,
       status === 'done' ? null : error,
+      best ? JSON.stringify(paths) : null,
     ]);
   }
 

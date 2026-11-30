@@ -6,6 +6,7 @@ import { AppDb } from '../src/db.ts';
 
 export const H = Array.from({ length: 15 }, (_, i) => `Headline Number ${i + 1}`);
 export const D = Array.from({ length: 4 }, (_, i) => `Description number ${i + 1} for this article.`);
+export const P = ['Easy-Recipes', 'Step-By-Step'];
 
 // A fresh database for each test, on the local Postgres (TEST_DATABASE_URL, default port 5433).
 const ADMIN = process.env.TEST_DATABASE_URL ?? 'postgres://postgres@127.0.0.1:5433/postgres';
@@ -36,7 +37,7 @@ export class FakeBatches implements BatchClient {
       const theme = allowed.find((t) => keyword.includes(t.toLowerCase().replace(/s$/, ''))) ?? 'Other';
       return { custom_id: req.custom_id, type: 'succeeded', text: JSON.stringify({ theme, topic: keyword.split(' ').slice(0, 2).join(' ') }) };
     }
-    return { custom_id: req.custom_id, type: 'succeeded', text: JSON.stringify({ descriptions: D, headlines: H }) };
+    return { custom_id: req.custom_id, type: 'succeeded', text: JSON.stringify({ paths: P, descriptions: D, headlines: H }) };
   }
   async create(requests: BatchRequest[]) {
     this.sent.push(requests);
@@ -84,7 +85,8 @@ export class FakeAds implements AdsPort {
   budgets = new Map<string, number>();
   adGroups: { id: string; name: string; campaignId: string }[] = [];
   keywords: { adGroupId: string; text: string; matchType: number }[] = [];
-  ads: { id: string; adGroupId: string; url: string; headlines: string[] }[] = [];
+  ads: { id: string; adGroupId: string; url: string; headlines: string[]; path1?: string; path2?: string }[] = [];
+  failPath: string | undefined; // Google rejects any ad whose first display path part is this
   failLists = false; // the country list query fails (as for an account that may not be asked)
   failAdUrl: string | undefined; // Google rejects the ad with this final URL
   failKeyword: string | undefined; // Google rejects this keyword
@@ -118,6 +120,7 @@ export class FakeAds implements AdsPort {
     const failures = operations.flatMap((op, index) => {
       const r = op.resource as any;
       if (op.entity === 'ad_group_ad' && r.ad.final_urls[0] === this.failAdUrl) return [{ index, message: 'A policy was violated.', code: 'policy_violation_error.2' }];
+      if (op.entity === 'ad_group_ad' && this.failPath && r.ad.responsive_search_ad.path1 === this.failPath) return [{ index, message: 'The path is not allowed.', code: 'ad_error.44' }];
       if (op.entity === 'ad_group_criterion' && r.keyword?.text === this.failKeyword) return [{ index, message: 'Keyword not allowed.', code: 'policy_violation_error.2' }];
       if (op.entity === 'campaign' && op.operation === 'update' && this.failUpdateOf && String(r.resource_name).endsWith(`/${this.failUpdateOf}`)) return [{ index, message: 'Resource was not found.', code: 'mutate_error.3' }];
       if (op.operation === 'remove' && this.failRemove && !String(op.resource).includes('preflight')) return [{ index, message: 'The operation is not allowed for removed resources.', code: 'operation_access_denied_error.11' }];
@@ -188,7 +191,7 @@ export class FakeAds implements AdsPort {
         }
         case 'ad_group_ad': {
           const adGroupId = real(r.ad_group).split('/').pop()!;
-          this.ads.push({ id, adGroupId, url: r.ad.final_urls[0], headlines: r.ad.responsive_search_ad.headlines.map((h: any) => h.text) });
+          this.ads.push({ id, adGroupId, url: r.ad.final_urls[0], headlines: r.ad.responsive_search_ad.headlines.map((h: any) => h.text), path1: r.ad.responsive_search_ad.path1, path2: r.ad.responsive_search_ad.path2 });
           return `customers/1/adGroupAds/${adGroupId}~${id}`;
         }
         default:

@@ -614,7 +614,15 @@ document.getElementById('run').addEventListener('input', function () {
                 : a.copy_status === 'failed'
                   ? `<div style="margin-top:10px"><span class="pill bad wrap">${esc(`no ad copy: ${a.copy_error ?? 'failed'}`.slice(0, 160))}</span></div>`
                   : `<div style="margin-top:10px">${pill('ad copy not written yet', 'n')}</div>`;
-            return `<div class="adcard"><div style="font-weight:600">${esc(a.title)}</div><a class="small" href="${esc(a.url)}" rel="noreferrer noopener" target="_blank">${esc(a.url)}</a>${copy}</div>`;
+            // The address the ad shows: the page's domain plus the display path parts.
+            let shown = '';
+            try {
+              const host = new URL(a.url).hostname.replace(/^www\./, '');
+              shown = (a.paths ?? []).length > 0 ? `<div class="small muted" style="margin-top:4px">Shown as <b style="color:var(--text)">${esc([host, ...(a.paths ?? [])].join('/'))}</b></div>` : a.copy_status === 'done' ? `<div class="small muted" style="margin-top:4px">Shown as ${esc(host)} (no display path)</div>` : '';
+            } catch {
+              shown = '';
+            }
+            return `<div class="adcard"><div style="font-weight:600">${esc(a.title)}</div><a class="small" href="${esc(a.url)}" rel="noreferrer noopener" target="_blank">${esc(a.url)}</a>${shown}${copy}</div>`;
           })
           .join('')}</div></div>`;
       })

@@ -280,10 +280,11 @@ export async function uploadCampaign(db: RunDb, ads: AdsPort, settings: RunSetti
   const leftOut: LeftOut[] = articles.filter((a) => a.copy_status !== 'done').map((a) => ({ url: a.url, status: 'skipped' as const, error: `no ad copy: ${a.copy_error ?? 'failed'}` }));
   let remaining = articles.filter((a) => a.copy_status === 'done');
   const rejectedKeywords = new Map<string, string>();
+  const noPaths = new Set<string>(); // ads Google refused once with their display path; sent again without it
 
   for (let round = 0; round < 10; round++) {
     // Articles with no keyword left can't be advertised.
-    const adsNow = adsFromArticles(remaining, new Set(rejectedKeywords.keys()));
+    const adsNow = adsFromArticles(remaining, new Set(rejectedKeywords.keys()), noPaths);
     for (const ad of adsNow.filter((a) => a.keywords.length === 0)) {
       leftOut.push({ url: ad.url, status: 'error', error: `every keyword was rejected by Google: ${keywordNotes(ad.adGroup, remaining.find((a) => a.url === ad.url)!.keywords, rejectedKeywords)}` });
     }
@@ -328,10 +329,13 @@ export async function uploadCampaign(db: RunDb, ads: AdsPort, settings: RunSetti
         log(`run ${db.runId}: "${name}" failed: ${error.message.slice(0, 300)}`);
         return;
       }
-      for (const [url, reason] of bad.ads) leftOut.push({ url, status: 'error', error: reason });
+      // An ad refused while it carried a display path gets one more try without the path; only then is it left out.
+      const retryBare = new Set([...bad.ads.keys()].filter((url) => !noPaths.has(url) && sendable.some((s) => s.url === url && s.paths.length > 0)));
+      for (const url of retryBare) noPaths.add(url);
+      for (const [url, reason] of bad.ads) if (!retryBare.has(url)) leftOut.push({ url, status: 'error', error: reason });
       for (const [key, reason] of bad.keywords) rejectedKeywords.set(key, reason);
-      remaining = remaining.filter((a) => !bad.ads.has(a.url));
-      log(`run ${db.runId}: "${name}": Google rejected ${bad.ads.size} ads and ${bad.keywords.size} keywords; sending again without them`);
+      remaining = remaining.filter((a) => !bad.ads.has(a.url) || retryBare.has(a.url));
+      log(`run ${db.runId}: "${name}": Google rejected ${bad.ads.size} ads (${retryBare.size} sent again without their display path) and ${bad.keywords.size} keywords; sending again`);
     }
   }
   await db.markCampaignAttemptFailed(name, 'too many rejected ads', UPLOAD_MAX_ATTEMPTS);
@@ -368,9 +372,10 @@ export async function topUpCampaign(db: RunDb, ads: AdsPort, settings: RunSettin
   const existingKeywords = new Set(keywordRows.map((r) => `${r.ad_group.name}\u0000${keywordKey(String(r.ad_group_criterion?.keyword?.text ?? ''))}`));
   const leftOut: { url: string; error: string }[] = [];
   const rejectedKeywords = new Map<string, string>();
+  const noPaths = new Set<string>();
 
   for (let round = 0; round < 10 && remaining.length > 0; round++) {
-    const adsNow = adsFromArticles(remaining, new Set(rejectedKeywords.keys()));
+    const adsNow = adsFromArticles(remaining, new Set(rejectedKeywords.keys()), noPaths);
     // An article needs at least one keyword in its ad group: a new one, or one already there.
     const usable = adsNow.filter((a) => a.keywords.length > 0);
     for (const ad of adsNow.filter((a) => a.keywords.length === 0)) leftOut.push({ url: ad.url, error: 'every keyword was rejected by Google' });
@@ -403,9 +408,11 @@ export async function topUpCampaign(db: RunDb, ads: AdsPort, settings: RunSettin
         log(`run ${db.runId}: top-up "${name}" failed: ${error.message.slice(0, 300)}`);
         return;
       }
-      for (const [url, reason] of bad.ads) leftOut.push({ url, error: reason });
+      const retryBare = new Set([...bad.ads.keys()].filter((url) => !noPaths.has(url) && usable.some((u) => u.url === url && u.paths.length > 0)));
+      for (const url of retryBare) noPaths.add(url);
+      for (const [url, reason] of bad.ads) if (!retryBare.has(url)) leftOut.push({ url, error: reason });
       for (const [key, reason] of bad.keywords) rejectedKeywords.set(key, reason);
-      remaining = remaining.filter((a) => !bad.ads.has(a.url));
+      remaining = remaining.filter((a) => !bad.ads.has(a.url) || retryBare.has(a.url));
       log(`run ${db.runId}: top-up "${name}": Google rejected ${bad.ads.size} ads and ${bad.keywords.size} keywords; sending again without them`);
     }
   }

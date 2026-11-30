@@ -1,7 +1,8 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { enums } from 'google-ads-api';
-import { H, D, FakeAds, FakeBatches, freshDb } from './fakes.ts';
+import { H, D, P, FakeAds, FakeBatches, freshDb } from './fakes.ts';
+import { cleanPaths, parseAdCopy, salvageAdCopy, systemPrompt } from '../src/adcopy.ts';
 import { AdsError } from '../src/ads.ts';
 import { AppDb } from '../src/db.ts';
 import { tickRun, tickAll, type Deps } from '../src/engine.ts';
@@ -285,7 +286,7 @@ test('default copy rules: the prompt carries them and clickbait lines are droppe
   const system = String(withDefault.batches.ofKind('a')[0][0].params.system);
   assert.match(system, /No clickbait or sensational wording/);
   assert.match(system, /"Best" and "2026"/);
-  assert.match(system, /Write the descriptions first/);
+  assert.match(system, /Write the display path first, then the descriptions, then the headlines/);
   const kept = (await withDefault.db.articleByIndex(0))!;
   assert.equal(kept.headlines!.length, 14, 'the banned line was dropped');
   assert.ok(!kept.headlines!.includes('The Hidden Secret Revealed'));
@@ -632,4 +633,64 @@ test('delete run with its campaigns: if Google refuses the removal, nothing is d
   await tickAll(deps);
   assert.equal(await app.run(runId), undefined);
   assert.equal(ads.live().length, 0);
+});
+
+test('display path: only parts Google accepts are kept; nothing is cut short', () => {
+  assert.deepEqual(cleanPaths(['Air-Fryer', 'Chicken-Thighs']), ['Air-Fryer', 'Chicken-Thighs']);
+  assert.deepEqual(cleanPaths(['  air fryer ', 'sweet_potato']), ['air-fryer', 'sweet-potato'], 'spaces and underscores become hyphens');
+  assert.deepEqual(cleanPaths(['Exactly15Chars-A', 'Good']), ['Good'], '16 characters is too long: left out, not shortened');
+  assert.deepEqual(cleanPaths(['Exactly15Chars-']), ['Exactly15Chars'], 'a trailing hyphen is dropped');
+  assert.deepEqual(cleanPaths(['Mac&Cheese', 'kitchen/tips', 'Best!', 'Sauté-Kale', '']), ['Sauté-Kale'], 'other punctuation is refused; accented letters are fine');
+  assert.deepEqual(cleanPaths(['Soups', 'soups', 'Stews', 'More']), ['Soups', 'Stews'], 'no repeats, at most two');
+  assert.deepEqual(cleanPaths(['Hidden-Secrets', 'Soup'], true), ['Soup'], 'the default rules drop clickbait here too');
+  assert.deepEqual(cleanPaths('Air-Fryer'), []);
+  assert.deepEqual(cleanPaths(undefined), []);
+  // The prompt asks for them, and both ways of reading an answer return them.
+  assert.match(systemPrompt(''), /Exactly 2 display path parts/);
+  const text = JSON.stringify({ paths: ['Air-Fryer', 'Way Too Long For A Path'], descriptions: D, headlines: H });
+  assert.deepEqual(parseAdCopy(text, false)!.paths, ['Air-Fryer']);
+  assert.deepEqual(salvageAdCopy(text.slice(0, text.length - 40), false)!.paths, ['Air-Fryer']);
+  // An answer without paths (as from before paths existed) is still complete copy.
+  assert.deepEqual(parseAdCopy(JSON.stringify({ descriptions: D, headlines: H }), false)!.paths, []);
+});
+
+test('display path: every new ad carries it, it is in the report, and an ad Google refuses with it is created without it', async () => {
+  const { ads, db, ticks } = await setup();
+  ads.failPath = undefined;
+  await ticks(6);
+  assert.equal(ads.ads.length, 30);
+  assert.ok(ads.ads.every((a) => a.path1 === P[0] && a.path2 === P[1]));
+  assert.deepEqual((await db.allArticles())[0].paths, P);
+  const report = await reportRows(db);
+  assert.equal(report[0].at(-1), 'Display path');
+  assert.equal(report[1].at(-1), P.join('/'));
+  assert.ok(report.every((r) => r.length === report[0].length));
+});
+
+test('display path: Google refuses the path, so the ad is sent again without it and still created', async () => {
+  const { ads, db, ticks } = await setup();
+  ads.failPath = P[0];
+  await ticks(6);
+  assert.equal(ads.ads.length, 30, 'every ad is created');
+  assert.ok(ads.ads.every((a) => a.path1 === undefined && a.path2 === undefined));
+  assert.ok((await db.allArticles()).every((a) => a.ad_status === 'uploaded'));
+  assert.ok((await db.campaigns()).every((c) => c.status === 'uploaded'));
+});
+
+test('display path: one usable part is sent as the first part; an article without parts gets an ad with no path', async () => {
+  const { ads, db, ticks, batches } = await setup();
+  batches.answer = (req) => {
+    const content = (req.params.messages as { content: string }[])[0]?.content ?? '';
+    if (req.custom_id.startsWith('a') && content.includes('chicken dish 0')) return { custom_id: req.custom_id, type: 'succeeded', text: JSON.stringify({ paths: ['This part is far too long', 'Chicken'], descriptions: D, headlines: H }) };
+    if (req.custom_id.startsWith('a') && content.includes('cake dish 1')) return { custom_id: req.custom_id, type: 'succeeded', text: JSON.stringify({ descriptions: D, headlines: H }) };
+    return batches.defaultAnswer(req);
+  };
+  await ticks(6);
+  const one = ads.ads.find((a) => a.url === 'https://example.com/chicken-0/')!;
+  assert.equal(one.path1, 'Chicken');
+  assert.equal(one.path2, undefined);
+  const none = ads.ads.find((a) => a.url === 'https://example.com/cake-1/')!;
+  assert.equal(none.path1, undefined);
+  assert.deepEqual((await db.article('https://example.com/cake-1/'))!.paths, []);
+  assert.equal(ads.ads.length, 30);
 });

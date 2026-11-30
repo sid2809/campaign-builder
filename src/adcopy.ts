@@ -11,7 +11,11 @@ import {
 export interface AdCopy {
   headlines: string[];
   descriptions: string[];
+  paths?: string[]; // the ad's display path: up to 2 parts, shown after the domain (ponly.com/Part-One/Part-Two)
 }
+
+export const MAX_PATH_LENGTH = 15; // Google's limit for each of the two parts
+export const PATHS_WANTED = 2;
 
 // Google's limits and the output format are fixed; the copy instructions come from the run (or the app default).
 export function systemPrompt(copyRules: string): string {
@@ -24,7 +28,8 @@ export function systemPrompt(copyRules: string): string {
   return `You write Google Ads responsive search ad copy for article pages.
 
 Rules:
-- Write the descriptions first, then the headlines.
+- Write the display path first, then the descriptions, then the headlines.
+- Exactly ${PATHS_WANTED} display path parts: the short text shown after the site's domain in the ad's address (domain/Part-One/Part-Two). Each part at most ${MAX_PATH_LENGTH} characters, letters, digits and hyphens only, no spaces (join words with a hyphen), Title-Case words. Take them from the article's main search keyword: the first part the broader subject, the second the specific one, e.g. Air-Fryer and Chicken-Thighs.
 - Exactly ${DESCRIPTIONS_WANTED} descriptions, each at most ${MAX_DESCRIPTION_LENGTH} characters including spaces.
 - Exactly ${HEADLINES_WANTED} headlines, each at most ${MAX_HEADLINE_LENGTH} characters including spaces. Count carefully. Stop after headline ${HEADLINES_WANTED}.
 - Every headline must be different in wording and angle; Google mixes them in any order, so each must make sense on its own.
@@ -37,11 +42,13 @@ ${rules}`;
 export const AD_COPY_SCHEMA = {
   type: 'object',
   // Descriptions first: if an answer runs long and is cut off, the descriptions are already written.
+  // The two short path parts come first of all, so a cut-off answer still has them.
   properties: {
+    paths: { type: 'array', items: { type: 'string' } },
     descriptions: { type: 'array', items: { type: 'string' } },
     headlines: { type: 'array', items: { type: 'string' } },
   },
-  required: ['descriptions', 'headlines'],
+  required: ['paths', 'descriptions', 'headlines'],
   additionalProperties: false,
 };
 
@@ -58,7 +65,25 @@ export function cleanAdCopy(raw: AdCopy, dropClickbait: boolean): AdCopy {
   return {
     headlines: cleanLines(raw.headlines, MAX_HEADLINE_LENGTH, true, dropClickbait).slice(0, HEADLINES_WANTED),
     descriptions: cleanLines(raw.descriptions, MAX_DESCRIPTION_LENGTH, false, dropClickbait).slice(0, DESCRIPTIONS_WANTED),
+    paths: cleanPaths(raw.paths, dropClickbait),
   };
+}
+
+// Keeps the path parts Google Ads will accept, in order: 1 to 15 characters, letters, digits and hyphens.
+// Spaces and underscores become hyphens; a part that still doesn't fit is left out, never cut short.
+// The ad is created either way: a missing path is not an error.
+export function cleanPaths(parts: unknown, dropClickbait = false): string[] {
+  if (!Array.isArray(parts)) return [];
+  const result: string[] = [];
+  for (const part of parts) {
+    if (typeof part !== 'string') continue;
+    const text = part.trim().replace(/[\s_]+/g, '-').replace(/-{2,}/g, '-').replace(/^-|-$/g, '');
+    if (text.length === 0 || text.length > MAX_PATH_LENGTH || !/^[\p{L}\p{N}-]+$/u.test(text)) continue;
+    if (dropClickbait && CLICKBAIT.test(text.replace(/-/g, ' '))) continue;
+    if (result.some((r) => r.toLowerCase() === text.toLowerCase())) continue;
+    result.push(text);
+  }
+  return result.slice(0, PATHS_WANTED);
 }
 
 function cleanLines(lines: unknown, maxLength: number, isHeadline: boolean, dropClickbait: boolean): string[] {
@@ -100,7 +125,7 @@ export function parseAdCopy(text: string, dropClickbait: boolean): AdCopy | unde
     try {
       const value = JSON.parse(candidate) as Partial<AdCopy>;
       if (!value || typeof value !== 'object' || !Array.isArray(value.headlines) || !Array.isArray(value.descriptions)) continue;
-      return cleanAdCopy({ headlines: value.headlines as string[], descriptions: value.descriptions as string[] }, dropClickbait);
+      return cleanAdCopy({ headlines: value.headlines as string[], descriptions: value.descriptions as string[], paths: value.paths }, dropClickbait);
     } catch {
       // try the next candidate
     }
@@ -114,7 +139,7 @@ export function salvageAdCopy(text: string, dropClickbait: boolean): AdCopy | un
   const descriptions = completeStrings(text, 'descriptions');
   const headlines = completeStrings(text, 'headlines');
   if (descriptions.length === 0 && headlines.length === 0) return undefined;
-  return cleanAdCopy({ headlines, descriptions }, dropClickbait);
+  return cleanAdCopy({ headlines, descriptions, paths: completeStrings(text, 'paths') }, dropClickbait);
 }
 
 function completeStrings(text: string, key: string): string[] {

@@ -136,6 +136,7 @@ export interface Ad {
   keywords: string[];
   headlines: string[];
   descriptions: string[];
+  paths: string[]; // display path parts, 0 to 2
 }
 
 // What Google resolved for a run at preflight: label resource names and the location / language IDs.
@@ -148,13 +149,15 @@ export interface Targets {
 export const keywordKey = (keyword: string) => keyword.toLowerCase().replace(/\s+/g, ' ').trim();
 
 // `rejected` holds keywords Google refused, as "<ad group>\u0000<keyword>"; they are left out.
-export function adsFromArticles(articles: ArticleRow[], rejected: Set<string> = new Set()): Ad[] {
+// `noPaths` holds the URLs of ads to send without their display path (Google refused the ad once with it).
+export function adsFromArticles(articles: ArticleRow[], rejected: Set<string> = new Set(), noPaths: Set<string> = new Set()): Ad[] {
   return articles.map((a) => ({
     url: a.url,
     adGroup: a.ad_group,
     keywords: [...new Set(a.keywords.map(keywordKey))].filter((k) => k && !rejected.has(`${a.ad_group}\u0000${k}`)),
     headlines: a.headlines ?? [],
     descriptions: a.descriptions ?? [],
+    paths: noPaths.has(a.url) ? [] : (a.paths ?? []).slice(0, 2),
   }));
 }
 
@@ -271,6 +274,8 @@ function appendAdGroups(
               responsive_search_ad: {
                 headlines: ad.headlines.map((text) => ({ text })),
                 descriptions: ad.descriptions.map((text) => ({ text })),
+                ...(ad.paths[0] ? { path1: ad.paths[0] } : {}),
+                ...(ad.paths[0] && ad.paths[1] ? { path2: ad.paths[1] } : {}),
               },
             },
           },
