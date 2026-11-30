@@ -68,6 +68,7 @@ interface FakeCampaign {
   languages: string[];
   labels: string[];
   removed: boolean;
+  budget?: string; // resource name of the campaign's budget
 }
 
 // An in-memory Google Ads account: stores what is created, answers the queries the app makes,
@@ -88,6 +89,8 @@ export class FakeAds implements AdsPort {
   failAdUrl: string | undefined; // Google rejects the ad with this final URL
   failKeyword: string | undefined; // Google rejects this keyword
   failNext: { kind: 'quota' | 'concurrent' | 'campaign'; times: number } | undefined; // the next N real mutates fail like this
+  failUpdateOf: string | undefined; // Google refuses to change the campaign with this ID (as for one removed by hand)
+  failRemove = false; // Google refuses every remove
   next = 100;
 
   addExistingCampaign(name: string): string {
@@ -96,7 +99,7 @@ export class FakeAds implements AdsPort {
     return id;
   }
   live(): FakeCampaign[] {
-    return this.campaigns.filter((c) => !c.removed && !String(c.fields.name).startsWith('Campaign Builder preflight test'));
+    return this.campaigns.filter((c) => !c.removed && !String(c.fields.name).startsWith('Ads Buddy AI preflight test'));
   }
 
   async mutate(operations: Operation[], options?: { validateOnly?: boolean }) {
@@ -116,6 +119,8 @@ export class FakeAds implements AdsPort {
       const r = op.resource as any;
       if (op.entity === 'ad_group_ad' && r.ad.final_urls[0] === this.failAdUrl) return [{ index, message: 'A policy was violated.', code: 'policy_violation_error.2' }];
       if (op.entity === 'ad_group_criterion' && r.keyword?.text === this.failKeyword) return [{ index, message: 'Keyword not allowed.', code: 'policy_violation_error.2' }];
+      if (op.entity === 'campaign' && op.operation === 'update' && this.failUpdateOf && String(r.resource_name).endsWith(`/${this.failUpdateOf}`)) return [{ index, message: 'Resource was not found.', code: 'mutate_error.3' }];
+      if (op.operation === 'remove' && this.failRemove && !String(op.resource).includes('preflight')) return [{ index, message: 'The operation is not allowed for removed resources.', code: 'operation_access_denied_error.11' }];
       if (op.entity === 'campaign' && op.operation === 'create' && this.campaigns.some((c) => !c.removed && c.fields.name === r.name)) {
         return [{ index, message: 'Duplicate campaign name.', code: 'campaign_error.12' }];
       }
@@ -156,7 +161,7 @@ export class FakeAds implements AdsPort {
         case 'campaign': {
           const resource = `customers/1/campaigns/${id}`;
           temp.set(r.resource_name, resource);
-          this.campaigns.push({ id, resource, fields: { ...r }, budgetMicros: this.budgets.get(real(r.campaign_budget)) ?? 0, locations: [], languages: [], labels: [], removed: false });
+          this.campaigns.push({ id, resource, fields: { ...r }, budgetMicros: this.budgets.get(real(r.campaign_budget)) ?? 0, locations: [], languages: [], labels: [], removed: false, budget: real(r.campaign_budget) });
           return resource;
         }
         case 'campaign_criterion': {
@@ -212,6 +217,10 @@ export class FakeAds implements AdsPort {
     if (gaql.includes('FROM campaign WHERE campaign.resource_name')) {
       const c = this.campaigns.find((x) => x.resource === quoted[0])!;
       return [{ campaign: c.fields, campaign_budget: { amount_micros: c.budgetMicros } }];
+    }
+    if (gaql.startsWith('SELECT campaign.resource_name, campaign.campaign_budget FROM campaign')) {
+      const wanted = gaql.match(/campaign\.id IN \(([^)]*)\)/)![1].split(',').map((s) => s.trim());
+      return this.campaigns.filter((c) => !c.removed && wanted.includes(c.id)).map((c) => ({ campaign: { resource_name: c.resource, campaign_budget: c.budget } }));
     }
     if (gaql.startsWith('SELECT campaign.id, campaign.name FROM campaign')) return this.campaigns.filter((c) => !c.removed).map((c) => ({ campaign: { id: c.id, name: c.fields.name } }));
     const ids = (gaql.match(/campaign\.id IN \(([^)]*)\)/)?.[1] ?? gaql.match(/campaign\.id = (\d+)/)?.[1] ?? '').split(',').map((s) => s.trim());

@@ -2,6 +2,7 @@ import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { enums } from 'google-ads-api';
 import { H, D, FakeAds, FakeBatches, freshDb } from './fakes.ts';
+import { AdsError } from '../src/ads.ts';
 import { AppDb } from '../src/db.ts';
 import { tickRun, tickAll, type Deps } from '../src/engine.ts';
 import { readInput } from '../src/csv.ts';
@@ -63,8 +64,8 @@ test('no review, no pilot: every campaign is created paused with the run\'s sett
     assert.deepEqual(c.labels.sort(), [ads.labels.get('Label A'), ads.labels.get('Label B')].sort());
   }
   // The preflight test campaign was created and removed.
-  assert.equal(ads.campaigns.filter((c) => String(c.fields.name).startsWith('Campaign Builder preflight test')).length, 1);
-  assert.ok(ads.campaigns.filter((c) => String(c.fields.name).startsWith('Campaign Builder preflight test')).every((c) => c.removed));
+  assert.equal(ads.campaigns.filter((c) => String(c.fields.name).startsWith('Ads Buddy AI preflight test')).length, 1);
+  assert.ok(ads.campaigns.filter((c) => String(c.fields.name).startsWith('Ads Buddy AI preflight test')).every((c) => c.removed));
   // Every article has an ad; every keyword of every article is in its ad group, exact match, once.
   const articles = await db.allArticles();
   assert.equal(ads.ads.length, 30);
@@ -234,7 +235,7 @@ test('a campaign that keeps failing is tried 3 times, then reported; the others 
   ads.mutate = async (operations, options) => {
     const campaign = operations.find((o) => o.entity === 'campaign' && o.operation === 'create');
     const name = (campaign?.resource as any)?.name as string | undefined;
-    if (!options?.validateOnly && name && !name.startsWith('Campaign Builder')) {
+    if (!options?.validateOnly && name && !name.startsWith('Ads Buddy AI')) {
       target ??= name;
       if (name === target) {
         ads.failNext = { kind: 'campaign', times: 1 };
@@ -447,4 +448,188 @@ test('no country = worldwide: campaigns get no location targeting, the preflight
   assert.ok(!ads.queries.some((q) => q.includes('country_code IN')));
   assert.match((await db.get('preflight_notes')) ?? '', /Worldwide, English/);
   assert.ok(ads.live().every((c) => c.fields.geo_target_type_setting.positive_geo_target_type === enums.PositiveGeoTargetType.PRESENCE));
+});
+
+test('pause and enable: one campaign or the whole run; a campaign Google refuses does not hold up the others', async () => {
+  const { ads, db, ticks } = await setup();
+  await ticks(6);
+  await db.set('enable_rest', 'requested');
+  await ticks(1);
+  const all = await db.campaigns();
+  assert.ok(all.length >= 3 && all.every((c) => c.enabled_at));
+  const status = (name: string) => ads.live().find((c) => c.fields.name === name)!.fields.status;
+
+  // One campaign.
+  assert.equal(await db.requestCampaigns('pause', [all[0].name]), 1);
+  await ticks(1);
+  assert.equal(status(all[0].name), enums.CampaignStatus.PAUSED);
+  assert.equal(status(all[1].name), enums.CampaignStatus.ENABLED);
+  assert.equal((await db.campaign(all[0].name))!.enabled_at, null);
+  assert.equal((await db.campaign(all[0].name))!.requested, null);
+  assert.match((await db.run()).status, /Uploaded \(paused\).* 1 not enabled yet/);
+  // A request that does not fit changes nothing: pausing a paused campaign, enabling an enabled one.
+  assert.equal(await db.requestCampaigns('pause', [all[0].name]), 0);
+  assert.equal(await db.requestCampaigns('enable', [all[1].name]), 0);
+  assert.equal(await db.requestCampaigns('enable', [all[0].name]), 1);
+  await ticks(1);
+  assert.equal(status(all[0].name), enums.CampaignStatus.ENABLED);
+  assert.match((await db.run()).status, /Uploaded and enabled/);
+
+  // The whole run, with one campaign Google refuses to change.
+  ads.failUpdateOf = all[1].campaign_id!;
+  assert.equal(await db.requestCampaigns('pause'), all.length);
+  await ticks(1);
+  for (const c of all) assert.equal(status(c.name), c.name === all[1].name ? enums.CampaignStatus.ENABLED : enums.CampaignStatus.PAUSED);
+  const refused = (await db.campaign(all[1].name))!;
+  assert.ok(refused.enabled_at);
+  assert.equal(refused.requested, null);
+  assert.match(refused.error ?? '', /could not pause: .*Resource was not found/);
+  assert.ok((await db.campaigns()).every((c) => c.requested === null));
+});
+
+test('stop: nothing more is written or uploaded until resume; pause still works while stopped', async () => {
+  const { ads, db, ticks, batches } = await setup({ pilot: 1 });
+  await ticks(6);
+  assert.equal(ads.live().length, 1);
+  await db.set('upload_rest', '1');
+  await db.set('stopped', '1');
+  const sentBefore = batches.sent.length;
+  await ticks(3);
+  assert.equal(ads.live().length, 1, 'no campaign may be created while the run is stopped');
+  assert.equal(batches.sent.length, sentBefore);
+  assert.match((await db.run()).status, /^Stopped by you/);
+  // What is already in Google Ads can still be enabled and paused.
+  await db.set('enable_pilot', 'requested');
+  await ticks(1);
+  assert.equal(ads.live()[0].fields.status, enums.CampaignStatus.ENABLED);
+  await db.requestCampaigns('pause');
+  await ticks(1);
+  assert.equal(ads.live()[0].fields.status, enums.CampaignStatus.PAUSED);
+  assert.match((await db.run()).status, /^Stopped by you/);
+  // Resume: the rest is uploaded.
+  await db.set('stopped', '0');
+  await ticks(3);
+  assert.equal(ads.live().length, (await db.campaigns()).length);
+  assert.ok((await db.campaigns()).every((c) => c.status === 'uploaded'));
+});
+
+test('stop before the themes are confirmed: the run asks again after resume', async () => {
+  const { db, ticks, batches } = await setup({ review: true });
+  await ticks(3);
+  assert.equal((await db.run()).waiting, 'themes');
+  await db.set('stopped', '1');
+  await db.setStatus('Stopped by you');
+  await ticks(2);
+  assert.equal((await db.run()).waiting, null);
+  assert.equal(batches.ofKind('t').length, 0);
+  await db.set('stopped', '0');
+  await ticks(1);
+  assert.equal((await db.run()).waiting, 'themes');
+});
+
+test('retry failed: a campaign that was not created and an article with no ad copy both get a fresh set of tries', async () => {
+  const { ads, db, ticks, batches } = await setup();
+  // One article never gets usable copy; one campaign fails 3 times.
+  batches.answer = (req) => (req.custom_id.startsWith('a') && (req.params.messages as { content: string }[])[0].content.includes('chicken dish 0') ? { custom_id: req.custom_id, type: 'succeeded', text: 'not json' } : batches.defaultAnswer(req));
+  const realMutate = ads.mutate.bind(ads);
+  let broken: string | undefined;
+  ads.mutate = async (operations, options) => {
+    const name = (operations.find((o) => o.entity === 'campaign' && o.operation === 'create')?.resource as any)?.name as string | undefined;
+    if (!options?.validateOnly && name && !name.startsWith('Ads Buddy AI')) {
+      broken ??= name;
+      if (name === broken) throw new AdsError([{ index: 1, message: 'Something is wrong with the campaign.', code: 'campaign_error.9' }], 'campaign');
+    }
+    return realMutate(operations, options);
+  };
+  await ticks(12);
+  assert.equal((await db.campaign(broken!))!.status, 'failed');
+  assert.equal((await db.article('https://example.com/chicken-0/'))!.copy_status, 'failed');
+  const before = await db.retryable();
+  assert.equal(before.campaigns, 1);
+  assert.equal(before.copy, 1);
+
+  // Both causes are gone; retry.
+  ads.mutate = realMutate;
+  batches.answer = (req) => batches.defaultAnswer(req);
+  assert.deepEqual(await db.retryFailed(), { campaigns: 1, ads: 0, copy: 1 });
+  await ticks(8);
+  assert.ok((await db.campaigns()).every((c) => c.status === 'uploaded'), JSON.stringify((await db.campaigns()).map((c) => [c.name, c.status, c.error])));
+  assert.ok((await db.allArticles()).every((a) => a.ad_status === 'uploaded' && a.ad_id), JSON.stringify((await db.allArticles()).filter((a) => a.ad_status !== 'uploaded').map((a) => [a.url, a.ad_status, a.error])));
+  assert.equal(ads.ads.length, 30);
+  assert.equal(new Set(ads.ads.map((a) => a.url)).size, 30, 'no article may get two ads');
+  assert.deepEqual(await db.retryable(), { campaigns: 0, ads: 0, copy: 0 });
+});
+
+test('retry failed: an ad Google refused is sent again into its existing campaign', async () => {
+  const { ads, db, ticks } = await setup();
+  ads.failAdUrl = 'https://example.com/chicken-2/';
+  await ticks(6);
+  assert.equal((await db.article('https://example.com/chicken-2/'))!.ad_status, 'error');
+  assert.deepEqual(await db.retryable(), { campaigns: 0, ads: 1, copy: 0 });
+  const campaignsBefore = ads.live().length;
+  ads.failAdUrl = undefined;
+  assert.deepEqual(await db.retryFailed(), { campaigns: 0, ads: 1, copy: 0 });
+  await ticks(2);
+  const article = (await db.article('https://example.com/chicken-2/'))!;
+  assert.equal(article.ad_status, 'uploaded');
+  assert.equal(ads.live().length, campaignsBefore, 'the ad goes into the existing campaign');
+  assert.equal(ads.ads.filter((a) => a.url === article.url).length, 1);
+});
+
+test('delete run, record only: the run is forgotten, Google Ads is untouched, the day\'s operation count is kept', async () => {
+  const { app, ads, db, ticks, runId, deps } = await setup();
+  await ticks(6);
+  await tickAll(deps); // the first full pass also loads Google's country and language lists (2 operations)
+  const live = ads.live().length;
+  const opsBefore = await app.opsLast24h();
+  assert.ok(live > 0 && opsBefore > 0);
+  const mutatesBefore = ads.calls.length;
+  await db.set('delete_requested', 'record');
+  await tickAll(deps);
+  assert.equal(await app.run(runId), undefined);
+  for (const table of ['articles', 'campaigns', 'run_state', 'batches', 'skipped_rows']) {
+    assert.equal((await app.pool.query(`SELECT COUNT(*)::int AS n FROM ${table} WHERE run_id = $1`, [runId])).rows[0].n, 0, table);
+  }
+  assert.equal(ads.live().length, live);
+  assert.equal(ads.calls.length, mutatesBefore, 'nothing may be sent to Google Ads');
+  assert.equal(await app.opsLast24h(), opsBefore);
+  await tickAll(deps); // a later pass has nothing to do and does not fail
+});
+
+test('delete run with its campaigns: campaigns and budgets are removed from Google Ads, then the run is forgotten', async () => {
+  const { app, ads, db, ticks, runId, deps } = await setup();
+  await ticks(6);
+  await db.set('enable_rest', 'requested');
+  await ticks(1);
+  const other = ads.addExistingCampaign('Someone else\'s campaign');
+  const count = ads.live().length - 1;
+  assert.ok(count > 0 && ads.budgets.size === count);
+  await db.set('delete_requested', 'remove');
+  await tickAll(deps);
+  assert.equal(await app.run(runId), undefined);
+  assert.deepEqual(ads.live().map((c) => c.id), [other], 'only this run\'s campaigns may be removed');
+  assert.equal(ads.budgets.size, 0);
+});
+
+test('delete run with its campaigns: if Google refuses the removal, nothing is deleted and the run says why', async () => {
+  const { app, ads, db, ticks, runId, deps } = await setup();
+  await ticks(6);
+  const live = ads.live().length;
+  ads.failRemove = true;
+  await db.set('delete_requested', 'remove');
+  await tickAll(deps);
+  const run = (await app.run(runId))!;
+  assert.match(run.status, /^Stopped: the campaigns could not be removed from Google Ads, so nothing was deleted/);
+  assert.equal(ads.live().length, live);
+  assert.equal((await db.campaigns()).length, live);
+  assert.equal(await db.get('delete_requested'), '');
+  await tickAll(deps);
+  assert.ok(await app.run(runId), 'the delete is not tried again by itself');
+  // A campaign removed by hand in Google Ads is skipped, the others are removed.
+  ads.failRemove = false;
+  ads.campaigns.find((c) => !c.removed && c.fields.name === (ads.live()[0].fields.name))!.removed = true;
+  await db.set('delete_requested', 'remove');
+  await tickAll(deps);
+  assert.equal(await app.run(runId), undefined);
+  assert.equal(ads.live().length, 0);
 });

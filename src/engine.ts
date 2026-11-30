@@ -2,12 +2,13 @@
 // set by the dashboard's buttons).
 //
 // Run state keys set by the dashboard: themes (confirmed list), approved, upload_rest, enable_pilot,
-// enable_rest, sync_requested, preflight ('' to try again).
+// enable_rest, sync_requested, preflight ('' to try again), stopped ('1' while the user has stopped the run),
+// delete_requested ('record' = forget the run; 'remove' = also remove its campaigns from Google Ads).
 import type { AppDb, RunDb } from './db.ts';
 import { collectCopyBatches, submitCopyBatch, type BatchClient } from './copy.ts';
 import { runGrouping } from './grouping.ts';
 import { AdsError, isQuotaError, type AdsPort } from './ads.ts';
-import { preflight, resolveTargets, campaignsInAccount, uploadCampaign, topUpCampaign, enableWave, sync, QuotaReached, googleQuotaExhausted } from './upload.ts';
+import { preflight, resolveTargets, campaignsInAccount, uploadCampaign, topUpCampaign, enableWave, applyCampaignRequests, removeRunCampaigns, sync, QuotaReached, googleQuotaExhausted } from './upload.ts';
 import { DEFAULT_DAILY_CAP, SYNC_EVERY_HOURS, UPLOAD_MAX_ATTEMPTS, type Wave } from './config.ts';
 import type { RunSettings } from './settings.ts';
 import { ensureLists } from './lists.ts';
@@ -32,31 +33,41 @@ export async function tickRun(deps: Deps, runId: number): Promise<void> {
   const run = await db.run();
   const settings = run.settings;
 
-  // 1. Ad copy for every article, from the start (it doesn't depend on the grouping).
-  await collectCopyBatches(db, deps.batches, settings);
-  await submitCopyBatch(db, deps.batches, settings);
+  // 0. "Delete run" comes before everything else: nothing more is written or uploaded for the run.
+  const deleteRequest = await db.get('delete_requested');
+  if (deleteRequest === 'record' || deleteRequest === 'remove') return deleteRun(deps, db, settings, deleteRequest);
 
-  // 2. Grouping. With review on, it waits for the theme list to be confirmed.
-  if (!(await runGrouping(db, deps.batches, settings))) return;
+  // A stopped run writes no ad copy and uploads nothing. Pause, enable and the sync still work for what
+  // is already in Google Ads.
+  const stopped = (await db.get('stopped')) === '1';
+  if (!stopped) {
+    // 1. Ad copy for every article, from the start (it doesn't depend on the grouping).
+    await collectCopyBatches(db, deps.batches, settings);
+    await submitCopyBatch(db, deps.batches, settings);
 
-  // 3. With review on, nothing goes to Google before Approve; the copy is shown once every answer is in.
-  if (settings.review && (await db.get('approved')) !== '1') {
-    const pending = await db.copyPending();
-    if (pending > 0) await db.setStatus(`Writing ad copy: ${pending} articles to go`);
-    else await db.setStatus('Waiting for you: review and approve', 'approve');
-    return;
+    // 2. Grouping. With review on, it waits for the theme list to be confirmed.
+    if (!(await runGrouping(db, deps.batches, settings))) return;
+
+    // 3. With review on, nothing goes to Google before Approve; the copy is shown once every answer is in.
+    if (settings.review && (await db.get('approved')) !== '1') {
+      const pending = await db.copyPending();
+      if (pending > 0) await db.setStatus(`Writing ad copy: ${pending} articles to go`);
+      else await db.setStatus('Waiting for you: review and approve', 'approve');
+      return;
+    }
   }
 
   // 4. Google Ads.
   const quotaUntil = await deps.app.getSetting('google_quota_until');
   if (quotaUntil && Date.parse(quotaUntil) > Date.now()) {
-    await db.setStatus(`Waiting: Google's daily API limit is used up. Resuming at ${quotaUntil}`);
+    await db.setStatus(stopped ? STOPPED_STATUS : `Waiting: Google's daily API limit is used up. Resuming at ${quotaUntil}`);
     return;
   }
   const cap = await dailyCap(deps.app);
   const ads = deps.adsFor(settings.account);
   try {
-    await uploads(db, ads, settings, cap);
+    if (!stopped) await uploads(db, ads, settings, cap);
+    await applyCampaignRequests(db, ads, settings, cap);
     for (const wave of ['pilot', 'rest'] as const) {
       if ((await db.get(`enable_${wave}`)) === 'requested') {
         await enableWave(db, ads, settings, cap, wave);
@@ -74,7 +85,34 @@ export async function tickRun(deps: Deps, runId: number): Promise<void> {
     }
     throw error;
   }
+  if (stopped) return db.setStatus(STOPPED_STATUS);
   await describe(db, settings);
+}
+
+export const STOPPED_STATUS = 'Stopped by you: nothing more is written or uploaded until you resume';
+
+// Deletes the run. With 'remove', its campaigns are first removed from Google Ads; if that cannot be done,
+// nothing is deleted and the reason is shown on the run.
+async function deleteRun(deps: Deps, db: RunDb, settings: RunSettings, request: 'record' | 'remove'): Promise<void> {
+  if (request === 'remove' && (await db.campaigns()).some((c) => c.campaign_id)) {
+    try {
+      await removeRunCampaigns(db, deps.adsFor(settings.account), await dailyCap(deps.app));
+    } catch (error) {
+      if (error instanceof AdsError && isQuotaError(error)) error = await googleQuotaExhausted(deps.app, error, 0, db.runId);
+      if (error instanceof QuotaReached) {
+        await db.setStatus(`Waiting: ${error.message}`); // the delete carries on after the wait
+        return;
+      }
+      const message = (error as Error).message ?? String(error);
+      await db.set('delete_requested', '');
+      await db.set('stopped', '1');
+      await db.setStatus(`Stopped: the campaigns could not be removed from Google Ads, so nothing was deleted. ${message}`.slice(0, 600));
+      log(`run ${db.runId}: delete failed: ${message}`);
+      return;
+    }
+  }
+  await deps.app.deleteRun(db.runId);
+  log(`run ${db.runId}: deleted (${request === 'remove' ? 'campaigns removed from Google Ads' : 'campaigns in Google Ads left as they are'})`);
 }
 
 // Which waves may be uploaded now: the pilot first; the rest after "Upload rest" (or at once when there is no pilot).
@@ -190,7 +228,8 @@ export async function tickAll(deps: Deps): Promise<void> {
       await tickRun(deps, id);
     } catch (error) {
       const message = (error as Error).message ?? String(error);
-      await deps.app.forRun(id).setStatus(`Error (will retry next minute): ${message.slice(0, 300)}`);
+      // A stopped run stays "Stopped": its error is logged, and tried again on the next pass like any other.
+      if ((await deps.app.forRun(id).get('stopped')) !== '1') await deps.app.forRun(id).setStatus(`Error (will retry next minute): ${message.slice(0, 300)}`);
       log(`run ${id}: error: ${(error as Error).stack ?? message}`);
     }
   }

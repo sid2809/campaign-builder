@@ -167,7 +167,7 @@ export async function preflight(db: RunDb, ads: AdsPort, settings: RunSettings, 
   }
 
   // 2. Create a test campaign (no ads), read its settings back from Google, then remove it.
-  const testName = `Campaign Builder preflight test ${new Date().toISOString()}`;
+  const testName = `Ads Buddy AI preflight test ${new Date().toISOString()}`;
   const testPlan = campaignOperations(settings.account, testName, [], settings, targets);
   await spend(db.app, cap, testPlan.operations.length, 'preflight test campaign', db.runId);
   const created = await ads.mutate(testPlan.operations);
@@ -431,6 +431,88 @@ export async function enableWave(db: RunDb, ads: AdsPort, settings: RunSettings,
   }
   if (toEnable.length > 0) log(`run ${db.runId}: ${toEnable.length} ${wave} campaigns enabled`);
   return toEnable.length;
+}
+
+// ---------- pause / enable single campaigns ----------
+// Carries out the pause and enable requests set by the dashboard. One campaign Google refuses (for example
+// one removed by hand in Google Ads) does not hold up the others: its request is dropped with the reason.
+export async function applyCampaignRequests(db: RunDb, ads: AdsPort, settings: RunSettings, cap: number): Promise<number> {
+  const cid = cleanCustomerId(settings.account);
+  const todo = await db.campaignsRequested();
+  if (todo.length === 0) return 0;
+  const operation = (c: (typeof todo)[number]) => ({
+    entity: 'campaign',
+    operation: 'update' as const,
+    resource: { resource_name: `customers/${cid}/campaigns/${c.campaign_id}`, status: c.requested === 'pause' ? enums.CampaignStatus.PAUSED : enums.CampaignStatus.ENABLED },
+  });
+  const record = async (c: (typeof todo)[number]) => (c.requested === 'pause' ? db.markPaused(c.name) : db.markEnabled(c.name));
+  let done = 0;
+  for (let i = 0; i < todo.length; i += 1000) {
+    const chunk = todo.slice(i, i + 1000);
+    await spend(db.app, cap, chunk.length, 'pause/enable', db.runId);
+    try {
+      await ads.mutate(chunk.map(operation));
+      for (const c of chunk) await record(c);
+      done += chunk.length;
+    } catch (error) {
+      if (!(error instanceof AdsError)) throw error;
+      if (isQuotaError(error)) throw await googleQuotaExhausted(db.app, error, chunk.length, db.runId);
+      if (isRetryableError(error)) return done; // tried again on the next pass
+      // The request is all-or-nothing, so find the campaign(s) Google refuses by sending them one at a time.
+      for (const c of chunk) {
+        await spend(db.app, cap, 1, 'pause/enable', db.runId);
+        try {
+          await ads.mutate([operation(c)]);
+          await record(c);
+          done++;
+        } catch (one) {
+          if (!(one instanceof AdsError)) throw one;
+          if (isQuotaError(one)) throw await googleQuotaExhausted(db.app, one, 1, db.runId);
+          if (isRetryableError(one)) continue;
+          await db.failCampaignRequest(c.name, `could not ${c.requested}: ${one.message.slice(0, 400)}`);
+          log(`run ${db.runId}: "${c.name}": could not ${c.requested}: ${one.message.slice(0, 200)}`);
+        }
+      }
+    }
+  }
+  if (done > 0) {
+    await db.set('sync_requested', '1');
+    log(`run ${db.runId}: ${done} campaigns paused or enabled on request`);
+  }
+  return done;
+}
+
+// ---------- remove (delete run with its campaigns) ----------
+// Removes the run's campaigns, and the budget each one has, from the Google Ads account. A campaign that
+// is no longer in the account is skipped. Removed campaigns cannot be restored.
+export async function removeRunCampaigns(db: RunDb, ads: AdsPort, cap: number): Promise<number> {
+  const ids = (await db.campaigns()).map((c) => c.campaign_id).filter((id): id is string => Boolean(id));
+  let removed = 0;
+  for (let i = 0; i < ids.length; i += 500) {
+    const rows = await queryCounted(
+      db,
+      ads,
+      cap,
+      `SELECT campaign.resource_name, campaign.campaign_budget FROM campaign WHERE campaign.id IN (${ids.slice(i, i + 500).join(', ')}) AND campaign.status != 'REMOVED'`,
+      'remove: find campaigns',
+    );
+    if (rows.length === 0) continue;
+    // Campaigns first, then their budgets (a budget in use cannot be removed).
+    const operations = [
+      ...rows.map((r) => ({ entity: 'campaign', operation: 'remove' as const, resource: String(r.campaign.resource_name) })),
+      ...rows.filter((r) => r.campaign.campaign_budget).map((r) => ({ entity: 'campaign_budget', operation: 'remove' as const, resource: String(r.campaign.campaign_budget) })),
+    ];
+    await spend(db.app, cap, operations.length, 'remove campaigns', db.runId);
+    try {
+      await ads.mutate(operations);
+    } catch (error) {
+      if (error instanceof AdsError && isQuotaError(error)) throw await googleQuotaExhausted(db.app, error, operations.length, db.runId);
+      throw error;
+    }
+    removed += rows.length;
+  }
+  log(`run ${db.runId}: ${removed} campaigns removed from Google Ads`);
+  return removed;
 }
 
 // ---------- sync ----------

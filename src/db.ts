@@ -98,6 +98,7 @@ CREATE TABLE IF NOT EXISTS ops (
   kind TEXT NOT NULL,
   run_id INTEGER
 );
+ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS requested TEXT;
 CREATE INDEX IF NOT EXISTS ops_ts ON ops (ts);
 CREATE INDEX IF NOT EXISTS articles_campaign ON articles (run_id, campaign);
 `;
@@ -141,6 +142,7 @@ export interface CampaignRow {
   error: string | null;
   enabled_at: Date | null;
   serving_status: string | null;
+  requested: 'pause' | 'enable' | null; // asked for by a dashboard button; the worker carries it out
 }
 
 export interface DomainRow {
@@ -281,6 +283,15 @@ export class AppDb {
         await q.query('INSERT INTO skipped_rows (run_id, row_number, url, title, keywords, reason) VALUES ($1, $2, $3, $4, $5, $6)', [runId, s.row_number, s.url, s.title, s.keywords, s.reason]);
       }
       return runId;
+    });
+  }
+
+  // Removes a run and everything recorded for it. The count of Google Ads operations (ops) is kept:
+  // it belongs to the day's limit, not to the run. Nothing in Google Ads is touched here.
+  async deleteRun(id: number): Promise<void> {
+    await this.tx(async (q) => {
+      for (const table of ['articles', 'skipped_rows', 'campaigns', 'batches', 'run_state']) await q.query(`DELETE FROM ${table} WHERE run_id = $1`, [id]);
+      await q.query('DELETE FROM runs WHERE id = $1', [id]);
     });
   }
 
@@ -568,7 +579,62 @@ export class RunDb {
   }
 
   async markEnabled(name: string): Promise<void> {
-    await this.changed('UPDATE campaigns SET enabled_at = now() WHERE run_id = $1 AND name = $2', [name]);
+    await this.changed('UPDATE campaigns SET enabled_at = now(), requested = NULL WHERE run_id = $1 AND name = $2', [name]);
+  }
+
+  async markPaused(name: string): Promise<void> {
+    await this.changed('UPDATE campaigns SET enabled_at = NULL, requested = NULL WHERE run_id = $1 AND name = $2', [name]);
+  }
+
+  // ---------- pause / enable asked for by the dashboard ----------
+  // Pause is for enabled campaigns, enable for uploaded ones that are paused. `names` undefined = every campaign
+  // of the run that the request fits. Returns how many campaigns were marked.
+  async requestCampaigns(request: 'pause' | 'enable', names?: string[]): Promise<number> {
+    const fits = request === 'pause' ? 'enabled_at IS NOT NULL' : 'enabled_at IS NULL';
+    if (names) return this.changed(`UPDATE campaigns SET requested = $2 WHERE run_id = $1 AND status = 'uploaded' AND campaign_id IS NOT NULL AND ${fits} AND name = ANY($3)`, [request, names]);
+    return this.changed(`UPDATE campaigns SET requested = $2 WHERE run_id = $1 AND status = 'uploaded' AND campaign_id IS NOT NULL AND ${fits}`, [request]);
+  }
+
+  async campaignsRequested(): Promise<CampaignRow[]> {
+    return this.rows("SELECT * FROM campaigns WHERE run_id = $1 AND requested IS NOT NULL AND status = 'uploaded' AND campaign_id IS NOT NULL ORDER BY position");
+  }
+
+  // The request could not be carried out: it is dropped and the reason is shown on the campaign.
+  async failCampaignRequest(name: string, error: string): Promise<void> {
+    await this.changed('UPDATE campaigns SET requested = NULL, error = $3 WHERE run_id = $1 AND name = $2', [name, error]);
+  }
+
+  // ---------- retry ----------
+  // What "Retry failed" would try again.
+  async retryable(): Promise<{ campaigns: number; ads: number; copy: number }> {
+    const [c] = await this.rows<{ n: number }>("SELECT COUNT(*)::int AS n FROM campaigns WHERE run_id = $1 AND status = 'failed'");
+    const [a] = await this.rows<{ ads: number; copy: number }>(
+      `SELECT COUNT(*) FILTER (WHERE a.copy_status = 'done' AND a.ad_status = 'error' AND c.status = 'uploaded')::int AS ads,
+              COUNT(*) FILTER (WHERE a.copy_status = 'failed')::int AS copy
+       FROM articles a LEFT JOIN campaigns c ON c.run_id = a.run_id AND c.name = a.campaign WHERE a.run_id = $1`,
+    );
+    return { campaigns: c.n, ads: a.ads, copy: a.copy };
+  }
+
+  // Gives everything that failed a fresh set of tries:
+  // - campaigns that were not created are queued again, with their articles;
+  // - articles with no ad copy get the copy written again;
+  // - ads Google refused in a campaign that exists are sent again into that campaign (the top-up path).
+  async retryFailed(): Promise<{ campaigns: number; ads: number; copy: number }> {
+    return this.app.tx(async (q) => {
+      const count = async (text: string) => (await q.query(text, [this.runId])).rowCount ?? 0;
+      const copy = await count("UPDATE articles SET copy_status = 'pending', copy_attempts = 0, batch_id = NULL, copy_error = NULL WHERE run_id = $1 AND copy_status = 'failed'");
+      await count(
+        `UPDATE articles a SET ad_status = 'pending', error = NULL FROM campaigns c
+         WHERE a.run_id = $1 AND c.run_id = a.run_id AND c.name = a.campaign AND c.status = 'failed' AND a.ad_status IN ('error', 'skipped')`,
+      );
+      const campaigns = await count("UPDATE campaigns SET status = 'pending', attempts = 0, error = NULL WHERE run_id = $1 AND status = 'failed'");
+      const ads = await count(
+        `UPDATE articles a SET ad_status = 'skipped', error = NULL FROM campaigns c
+         WHERE a.run_id = $1 AND c.run_id = a.run_id AND c.name = a.campaign AND c.status = 'uploaded' AND a.ad_status = 'error' AND a.copy_status = 'done'`,
+      );
+      return { campaigns, ads, copy };
+    });
   }
 
   async setCampaignServing(campaignId: string, status: string): Promise<void> {
