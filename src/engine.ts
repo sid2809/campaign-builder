@@ -8,7 +8,7 @@ import type { AppDb, RunDb } from './db.ts';
 import { collectCopyBatches, submitCopyBatch, type BatchClient } from './copy.ts';
 import { runGrouping } from './grouping.ts';
 import { AdsError, isQuotaError, type AdsPort } from './ads.ts';
-import { preflight, resolveTargets, campaignsInAccount, uploadCampaign, topUpCampaign, enableWave, applyCampaignRequests, removeRunCampaigns, sync, QuotaReached, googleQuotaExhausted } from './upload.ts';
+import { preflight, resolveTargets, campaignsInAccount, uploadCampaign, topUpCampaign, enableWave, applyCampaignRequests, removeRunCampaigns, speedGate, sync, QuotaReached, googleQuotaExhausted } from './upload.ts';
 import { DEFAULT_DAILY_CAP, SYNC_EVERY_HOURS, UPLOAD_MAX_ATTEMPTS, type Wave } from './config.ts';
 import type { RunSettings } from './settings.ts';
 import { ensureLists } from './lists.ts';
@@ -146,7 +146,11 @@ async function uploads(db: RunDb, ads: AdsPort, settings: RunSettings, cap: numb
   }
 
   const targets = await resolveTargets(db, ads, settings, cap);
+  // Speed: the run's own speed and its account's limit. When the next campaign is not due yet, the upload
+  // waits; when it is, the time is cleared.
+  let held: Awaited<ReturnType<typeof speedGate>> | undefined;
   for (const wave of waves) {
+    if (held) break;
     // The rest waits until every pilot campaign is done (uploaded or failed).
     if (wave === 'rest' && (await db.campaigns('pilot')).some((c) => c.status === 'pending')) continue;
     const todo = ready[wave];
@@ -154,11 +158,20 @@ async function uploads(db: RunDb, ads: AdsPort, settings: RunSettings, cap: numb
     // Protects against creating a campaign twice after a crash: a campaign of this run already in the account is taken over.
     const existing = await campaignsInAccount(db, ads, cap, todo.map((c) => c.name));
     for (const campaign of todo) {
+      // A campaign already in the account (created just before a crash) is only recorded, so it is not held back.
+      if (!existing.has(campaign.name)) {
+        const gate = await speedGate(db, settings);
+        if (!gate.ok) {
+          held = gate;
+          break;
+        }
+      }
       await uploadCampaign(db, ads, settings, cap, targets, campaign.name, existing);
       await db.set('sync_requested', '1');
       await db.set('last_upload', new Date().toISOString());
     }
   }
+  await db.set('held', held ? JSON.stringify({ until: new Date(Date.now() + held.waitSeconds * 1000).toISOString(), by: held.by }) : '');
   // Ads whose copy came after their campaign was uploaded go into the existing campaign.
   for (const wave of waves) {
     for (const campaign of await db.campaignsToTopUp(wave)) {
@@ -195,11 +208,19 @@ async function describe(db: RunDb, settings: RunSettings): Promise<void> {
 
   if (state.preflight === 'failed') return db.setStatus(`Stopped: preflight failed: ${state.preflight_notes ?? ''}`.slice(0, 600));
   const hasPilot = settings.pilot > 0;
-  if (hasPilot && pendingOf('pilot') > 0) return db.setStatus(`Uploading pilot: ${pendingOf('pilot')} campaigns to go${copyPending > 0 ? ' (waiting for ad copy)' : ''}`);
+  // While the speed limit holds the next campaign back, the status says until when and which limit.
+  let paced = '';
+  try {
+    const held = state.held ? (JSON.parse(state.held) as { until: string; by: string }) : undefined;
+    if (held && Date.parse(held.until) > Date.now()) paced = `. Next campaign at ${held.until.slice(11, 16)} UTC (${held.by === 'account' ? "the account's speed limit" : "the run's speed"})`;
+  } catch {
+    paced = '';
+  }
+  if (hasPilot && pendingOf('pilot') > 0) return db.setStatus(`Uploading pilot: ${pendingOf('pilot')} campaigns to go${copyPending > 0 ? ' (waiting for ad copy)' : ''}${paced}`);
   if (hasPilot && state.upload_rest !== '1' && pendingOf('rest') > 0) {
     return db.setStatus(`Pilot uploaded (paused): ${uploaded.length} campaigns${failedNote}. Next: Enable pilot, Upload rest`);
   }
-  if (pendingOf('rest') > 0) return db.setStatus(`Uploading: ${pendingOf('rest')} campaigns to go${copyPending > 0 ? ' (waiting for ad copy)' : ''}`);
+  if (pendingOf('rest') > 0) return db.setStatus(`Uploading: ${pendingOf('rest')} campaigns to go${copyPending > 0 ? ' (waiting for ad copy)' : ''}${paced}`);
 
   const toppingUp = (await db.campaignsToTopUp('pilot')).length + (await db.campaignsToTopUp('rest')).length;
   if (toppingUp > 0) return db.setStatus(`Adding late ads to ${toppingUp} campaigns`);
@@ -222,7 +243,10 @@ export async function tickAll(deps: Deps): Promise<void> {
   }
   const active = await deps.app.activeRuns();
   const requested = await deps.app.pool.query("SELECT run_id FROM run_state WHERE key = 'sync_requested' AND value = '1'");
-  const ids = [...new Set([...active.map((r) => r.id), ...requested.rows.map((r) => r.run_id as number)])].sort((a, b) => a - b);
+  // The run whose last upload is oldest goes first, so runs that share an account's speed limit take turns.
+  const lastUploads = await deps.app.pool.query('SELECT run_id, MAX(uploaded_at) AS last FROM campaigns WHERE uploaded_at IS NOT NULL GROUP BY run_id');
+  const lastOf = new Map<number, number>(lastUploads.rows.map((r) => [r.run_id as number, new Date(r.last).getTime()]));
+  const ids = [...new Set([...active.map((r) => r.id), ...requested.rows.map((r) => r.run_id as number)])].sort((a, b) => (lastOf.get(a) ?? 0) - (lastOf.get(b) ?? 0) || a - b);
   for (const id of ids) {
     try {
       await tickRun(deps, id);

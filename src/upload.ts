@@ -20,7 +20,7 @@ import {
   keywordKey,
 } from './ads.ts';
 import { RSA_FINAL_URL_SUFFIX, SYNC_RESERVE, UPLOAD_MAX_ATTEMPTS, WAVES, type Wave } from './config.ts';
-import type { RunSettings } from './settings.ts';
+import { speedOf, type RunSettings } from './settings.ts';
 import { log } from './log.ts';
 
 export class QuotaReached extends Error {}
@@ -107,6 +107,29 @@ export async function resolveTargets(db: RunDb, ads: AdsPort, settings: RunSetti
   await db.set('targets', JSON.stringify(targets));
   await db.set('targets_names', [...(settings.countries.length === 0 ? ['Worldwide'] : []), ...names].join(', '));
   return targets;
+}
+
+// ---------- upload speed ----------
+// May one more campaign be created now, at `rate` campaigns per hour? Up to 60 an hour they are spaced
+// evenly (6 an hour = one every 10 minutes); above that, a number per minute. `waitSeconds` is how long
+// until the next one is due (0 when it may go now).
+export function paceCheck(rate: number, pace: { sinceLast: number | undefined; lastMinute: number }): { ok: boolean; waitSeconds: number } {
+  if (!(rate > 0)) return { ok: true, waitSeconds: 0 };
+  if (rate <= 60) {
+    const interval = 3600 / rate;
+    const wait = pace.sinceLast === undefined ? 0 : interval - pace.sinceLast;
+    return wait <= 0 ? { ok: true, waitSeconds: 0 } : { ok: false, waitSeconds: wait };
+  }
+  return pace.lastMinute < Math.ceil(rate / 60) ? { ok: true, waitSeconds: 0 } : { ok: false, waitSeconds: 60 };
+}
+
+// The run's own speed and its account's limit (shared by every run on the account) both have to allow it.
+export async function speedGate(db: RunDb, settings: RunSettings): Promise<{ ok: boolean; waitSeconds: number; by: 'run' | 'account' | '' }> {
+  const own = paceCheck(speedOf(settings), await db.pace());
+  const limit = await db.app.accountLimit(settings.account);
+  const account = limit === undefined ? { ok: true, waitSeconds: 0 } : paceCheck(limit, await db.app.accountPace(settings.account));
+  if (own.ok && account.ok) return { ok: true, waitSeconds: 0, by: '' };
+  return account.waitSeconds >= own.waitSeconds ? { ok: false, waitSeconds: account.waitSeconds, by: 'account' } : { ok: false, waitSeconds: own.waitSeconds, by: 'run' };
 }
 
 // ---------- campaigns already in the account ----------

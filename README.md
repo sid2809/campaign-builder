@@ -89,3 +89,15 @@ against the Google Ads API message definitions. They never call Google or Anthro
 | Delete run | Only for a run that is stopped or whose uploads are over; the run name must be typed. Either the run alone is forgotten, or its campaigns and budgets are first removed from Google Ads. If the removal fails, nothing is deleted. |
 
 The app's name in the pages is Ads Buddy AI. The repo, the package, the session cookie (`cb`) and the Railway services keep their names.
+
+## Upload speed
+
+- Every run has a speed in campaigns per hour, chosen on the New run form (Gentle about 1,000 ads a day, Steady about 2,000, Full = daily cap only, or Custom). There is no default.
+- An account can have a limit in campaigns per hour, shared by every run on the account; runs that share it take turns (the run whose last upload is oldest goes first).
+- Up to 60 an hour, campaigns are spaced evenly; above that, a number per minute. The worker passes once a minute, so the real speed is never above the setting and can be slightly below it.
+- Everything is seen and changed on the Speed page, also while a run uploads. The daily cap is set there too.
+- The limits cover creating campaigns only. Pause, enable, refresh, delete, late ads and the preflight are not slowed.
+
+## Display path
+
+The model writes two display path parts (15 characters each; letters, digits, hyphens) with the ad copy. A part that does not fit is left out, never cut. An ad Google refuses while it carries a path is sent once more without it.

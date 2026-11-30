@@ -17,6 +17,33 @@ export interface RunSettings {
   review: boolean; // stop for theme confirmation and Approve
   copyRules: string; // empty = the app default
   model: string;
+  speed?: number; // campaigns created per hour, at most; 0 or missing = no speed limit (the daily cap only)
+}
+
+// The upload speed choices of the New run form. A run has no default: one must be picked.
+// Gentle and Steady aim at a number of ads a day, whatever the size of the run's campaigns.
+export const SPEED_CHOICES = {
+  gentle: { label: 'Gentle', adsPerDay: 1000, hint: 'about 1,000 ads a day' },
+  steady: { label: 'Steady', adsPerDay: 2000, hint: 'about 2,000 ads a day' },
+  full: { label: 'Full', adsPerDay: 0, hint: 'as fast as the daily cap allows' },
+  custom: { label: 'Custom', adsPerDay: 0, hint: 'you type the campaigns per hour' },
+} as const;
+export type SpeedChoice = keyof typeof SPEED_CHOICES;
+export const MAX_SPEED = 1000; // campaigns per hour
+
+// Campaigns per hour that give about `adsPerDay` ads a day with campaigns of `adsPerCampaign` ads (2 decimals, at least 0.01).
+export function speedFor(adsPerDay: number, adsPerCampaign: number): number {
+  return Math.max(0.01, Math.round((adsPerDay / 24 / Math.max(1, adsPerCampaign)) * 100) / 100);
+}
+
+export const speedOf = (settings: RunSettings): number => (Number.isFinite(settings.speed) && settings.speed! > 0 ? settings.speed! : 0);
+
+// Reads a typed speed: a number of campaigns per hour from 0.01 to MAX_SPEED, at most 2 decimals. Undefined if it is not one.
+export function parseSpeed(raw: string | undefined): number | undefined {
+  const text = (raw ?? '').trim();
+  const n = Number(text);
+  if (text === '' || !Number.isFinite(n) || n < 0.01 || n > MAX_SPEED || Math.abs(n * 100 - Math.round(n * 100)) > 1e-9) return undefined;
+  return n;
 }
 
 export const DEFAULT_SETTINGS: RunSettings = {
@@ -76,6 +103,19 @@ export function parseSettings(form: Record<string, string | undefined>, forRun: 
   if (!model) problems.push('Model: choose one from the list');
   const review = form.review === 'yes' ? true : form.review === 'no' ? false : undefined;
   if (review === undefined) problems.push('Review before publishing: choose yes or no');
+  // Upload speed: asked on every run (no default). A domain's defaults carry none.
+  let speed = 0;
+  if (forRun) {
+    const choice = form.speedChoice as SpeedChoice | undefined;
+    const adsPerCampaign = (Number(form.adsPerAdGroup) || 1) * (Number(form.adGroupsPerCampaign) || 1);
+    if (choice === 'gentle' || choice === 'steady') speed = speedFor(SPEED_CHOICES[choice].adsPerDay, adsPerCampaign);
+    else if (choice === 'full') speed = 0;
+    else if (choice === 'custom') {
+      const typed = parseSpeed(form.speedCustom);
+      if (typed === undefined) problems.push(`Upload speed: "${(form.speedCustom ?? '').trim()}" is not a number of campaigns per hour from 0.01 to ${MAX_SPEED} (at most 2 decimals)`);
+      else speed = typed;
+    } else problems.push('Upload speed: choose Gentle, Steady, Full or Custom');
+  }
   const settings: RunSettings = {
     account,
     labels,
@@ -92,6 +132,7 @@ export function parseSettings(form: Record<string, string | undefined>, forRun: 
     review: review ?? true,
     copyRules: (form.copyRules ?? '').trim(),
     model: model ?? DEFAULT_MODEL,
+    speed,
   };
   return { settings, problems };
 }

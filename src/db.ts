@@ -100,6 +100,7 @@ CREATE TABLE IF NOT EXISTS ops (
 );
 ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS requested TEXT;
 ALTER TABLE articles ADD COLUMN IF NOT EXISTS paths JSONB;
+ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS uploaded_at TIMESTAMPTZ;
 CREATE INDEX IF NOT EXISTS ops_ts ON ops (ts);
 CREATE INDEX IF NOT EXISTS articles_campaign ON articles (run_id, campaign);
 `;
@@ -144,6 +145,7 @@ export interface CampaignRow {
   error: string | null;
   enabled_at: Date | null;
   serving_status: string | null;
+  uploaded_at: Date | null; // when the campaign was created in Google Ads (null for campaigns from before speed control)
   requested: 'pause' | 'enable' | null; // asked for by a dashboard button; the worker carries it out
 }
 
@@ -296,6 +298,55 @@ export class AppDb {
       }
       return runId;
     });
+  }
+
+  // ---------- upload speed ----------
+  // An account is known by its 10 digits, however it was typed (197-844-9758 or 1978449758).
+  static accountKey(account: string): string {
+    return account.replace(/\D/g, '');
+  }
+
+  async setRunSpeed(id: number, speed: number): Promise<void> {
+    await this.pool.query("UPDATE runs SET settings = jsonb_set(settings, '{speed}', to_jsonb($2::numeric)) WHERE id = $1", [id, speed]);
+  }
+
+  // The account's limit in campaigns per hour; undefined = not set.
+  async accountLimit(account: string): Promise<number | undefined> {
+    const n = Number(await this.getSetting(`account_limit:${AppDb.accountKey(account)}`));
+    return Number.isFinite(n) && n > 0 ? n : undefined;
+  }
+
+  async setAccountLimit(account: string, limit: number | undefined): Promise<void> {
+    const key = `account_limit:${AppDb.accountKey(account)}`;
+    if (limit === undefined) await this.pool.query('DELETE FROM app_settings WHERE key = $1', [key]);
+    else await this.setSetting(key, String(limit));
+  }
+
+  // Campaigns created on an account by every run: seconds since the last one (undefined if none), and how many in the last minute.
+  async accountPace(account: string): Promise<{ sinceLast: number | undefined; lastMinute: number }> {
+    const r = await this.pool.query(
+      `SELECT EXTRACT(EPOCH FROM (now() - MAX(c.uploaded_at)))::float AS since, COUNT(*) FILTER (WHERE c.uploaded_at > now() - interval '60 seconds')::int AS last_minute
+       FROM campaigns c JOIN runs r ON r.id = c.run_id WHERE c.uploaded_at IS NOT NULL AND regexp_replace(r.settings->>'account', '\\D', '', 'g') = $1`,
+      [AppDb.accountKey(account)],
+    );
+    return { sinceLast: r.rows[0].since ?? undefined, lastMinute: r.rows[0].last_minute };
+  }
+
+  // For the Speed page: every run with its numbers, and what was created lately.
+  async speedRows(): Promise<{ id: number; name: string; settings: RunSettings; status: string; waiting: string | null; domain_name: string; articles: number; keywords: number; ad_groups: number; campaigns: number; pending: number; last_hour: number; last_day: number; stopped: boolean }[]> {
+    const r = await this.pool.query(
+      `SELECT r.id, r.name, r.settings, r.status, r.waiting, d.name AS domain_name,
+              COALESCE(a.articles, 0)::int AS articles, COALESCE(a.keywords, 0)::int AS keywords, COALESCE(a.ad_groups, 0)::int AS ad_groups,
+              COALESCE(c.campaigns, 0)::int AS campaigns, COALESCE(c.pending, 0)::int AS pending, COALESCE(c.last_hour, 0)::int AS last_hour, COALESCE(c.last_day, 0)::int AS last_day,
+              EXISTS (SELECT 1 FROM run_state s WHERE s.run_id = r.id AND s.key = 'stopped' AND s.value = '1') AS stopped
+       FROM runs r JOIN domains d ON d.id = r.domain_id
+       LEFT JOIN (SELECT run_id, COUNT(*) AS articles, SUM(jsonb_array_length(keywords)) AS keywords, COUNT(DISTINCT (campaign, ad_group)) FILTER (WHERE campaign <> '') AS ad_groups FROM articles GROUP BY run_id) a ON a.run_id = r.id
+       LEFT JOIN (SELECT run_id, COUNT(*) AS campaigns, COUNT(*) FILTER (WHERE status = 'pending') AS pending,
+                         COUNT(*) FILTER (WHERE uploaded_at > now() - interval '1 hour') AS last_hour, COUNT(*) FILTER (WHERE uploaded_at > now() - interval '24 hours') AS last_day
+                  FROM campaigns GROUP BY run_id) c ON c.run_id = r.id
+       ORDER BY r.id DESC`,
+    );
+    return r.rows;
   }
 
   // Removes a run and everything recorded for it. The count of Google Ads operations (ops) is kept:
@@ -555,7 +606,7 @@ export class RunDb {
     leftOut: { url: string; status: 'error' | 'skipped'; error: string }[],
   ): Promise<void> {
     await this.app.tx(async (q) => {
-      await q.query("UPDATE campaigns SET status = 'uploaded', campaign_id = $3, error = NULL WHERE run_id = $1 AND name = $2", [this.runId, name, campaignId]);
+      await q.query("UPDATE campaigns SET status = 'uploaded', campaign_id = $3, error = NULL, uploaded_at = COALESCE(uploaded_at, now()) WHERE run_id = $1 AND name = $2", [this.runId, name, campaignId]);
       for (const ad of ads) {
         await q.query("UPDATE articles SET ad_status = 'uploaded', ad_group_id = $3, ad_id = $4, error = $5 WHERE run_id = $1 AND url = $2", [this.runId, ad.url, ad.adGroupId, ad.adId, ad.note ?? null]);
       }
@@ -599,6 +650,14 @@ export class RunDb {
 
   async markPaused(name: string): Promise<void> {
     await this.changed('UPDATE campaigns SET enabled_at = NULL, requested = NULL WHERE run_id = $1 AND name = $2', [name]);
+  }
+
+  // Campaigns this run created: seconds since the last one (undefined if none), and how many in the last minute.
+  async pace(): Promise<{ sinceLast: number | undefined; lastMinute: number }> {
+    const [row] = await this.rows<{ since: number | null; last_minute: number }>(
+      "SELECT EXTRACT(EPOCH FROM (now() - MAX(uploaded_at)))::float AS since, COUNT(*) FILTER (WHERE uploaded_at > now() - interval '60 seconds')::int AS last_minute FROM campaigns WHERE run_id = $1 AND uploaded_at IS NOT NULL",
+    );
+    return { sinceLast: row.since ?? undefined, lastMinute: row.last_minute };
   }
 
   // ---------- pause / enable asked for by the dashboard ----------

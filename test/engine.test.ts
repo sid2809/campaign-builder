@@ -6,6 +6,7 @@ import { cleanPaths, parseAdCopy, salvageAdCopy, systemPrompt } from '../src/adc
 import { AdsError } from '../src/ads.ts';
 import { AppDb } from '../src/db.ts';
 import { tickRun, tickAll, type Deps } from '../src/engine.ts';
+import { paceCheck } from '../src/upload.ts';
 import { readInput } from '../src/csv.ts';
 import { reportRows } from '../src/report.ts';
 import { DEFAULT_SETTINGS, type RunSettings } from '../src/settings.ts';
@@ -693,4 +694,108 @@ test('display path: one usable part is sent as the first part; an article withou
   assert.equal(none.path1, undefined);
   assert.deepEqual((await db.article('https://example.com/cake-1/'))!.paths, []);
   assert.equal(ads.ads.length, 30);
+});
+
+test('speed: campaigns are spaced evenly up to 60 an hour, and counted per minute above that', () => {
+  const none = { sinceLast: undefined, lastMinute: 0 };
+  assert.deepEqual(paceCheck(0, { sinceLast: 1, lastMinute: 50 }), { ok: true, waitSeconds: 0 }, '0 = no speed limit');
+  assert.deepEqual(paceCheck(2, none), { ok: true, waitSeconds: 0 }, 'the first campaign goes at once');
+  assert.deepEqual(paceCheck(2, { sinceLast: 600, lastMinute: 0 }), { ok: false, waitSeconds: 1200 }, '2 an hour = one every 30 minutes');
+  assert.deepEqual(paceCheck(2, { sinceLast: 1800, lastMinute: 0 }), { ok: true, waitSeconds: 0 });
+  assert.equal(paceCheck(0.5, { sinceLast: 3600, lastMinute: 0 }).ok, false, 'half a campaign an hour = one every 2 hours');
+  assert.equal(paceCheck(0.5, { sinceLast: 7200, lastMinute: 0 }).ok, true);
+  assert.equal(paceCheck(60, { sinceLast: 59, lastMinute: 1 }).ok, false);
+  assert.equal(paceCheck(60, { sinceLast: 60, lastMinute: 0 }).ok, true);
+  assert.equal(paceCheck(120, { sinceLast: 1, lastMinute: 1 }).ok, true, '120 an hour = 2 a minute');
+  assert.equal(paceCheck(120, { sinceLast: 1, lastMinute: 2 }).ok, false);
+});
+
+// Moves the recorded upload times back, as if that much time had passed.
+const later = (app: AppDb, minutes: number) => app.pool.query(`UPDATE campaigns SET uploaded_at = uploaded_at - interval '${minutes} minutes' WHERE uploaded_at IS NOT NULL`);
+
+test('speed of a run: one campaign, then the next only when it is due; a change of speed takes effect on the next pass', async () => {
+  const { app, ads, db, ticks, runId } = await setup({ speed: 2 });
+  await ticks(6);
+  assert.equal(ads.live().length, 1, 'only one campaign in the first half hour');
+  assert.match((await db.run()).status, /^Uploading: \d+ campaigns to go\. Next campaign at \d\d:\d\d UTC \(the run's speed\)$/);
+  await ticks(3);
+  assert.equal(ads.live().length, 1);
+  await later(app, 29);
+  await ticks(1);
+  assert.equal(ads.live().length, 1, '29 minutes is not yet 30');
+  await later(app, 1);
+  await ticks(3);
+  assert.equal(ads.live().length, 2, 'one more after 30 minutes, and only one');
+  // Faster: 120 an hour is 2 a minute.
+  await app.setRunSpeed(runId, 120);
+  await later(app, 2);
+  await ticks(1);
+  assert.equal(ads.live().length, 4);
+  // No limit: everything that is left goes up.
+  await app.setRunSpeed(runId, 0);
+  await ticks(2);
+  const campaigns = await db.campaigns();
+  assert.ok(campaigns.length > 4 && campaigns.every((c) => c.status === 'uploaded'));
+  assert.equal(ads.live().length, campaigns.length);
+  assert.match((await db.run()).status, /^Uploaded \(paused\)/);
+  // Nothing is created twice, and every article has its ad.
+  assert.equal(ads.ads.length, 30);
+});
+
+test('speed limit of an account: runs on the account share it and take turns; another account is not slowed', async () => {
+  const app = await freshDb();
+  open.push(app);
+  const batches = new FakeBatches();
+  const adsOf = new Map<string, FakeAds>();
+  const deps: Deps = { app, batches, adsFor: (id) => adsOf.get(id) ?? adsOf.set(id, new FakeAds()).get(id)! };
+  const domainId = await app.createDomain('example.com', DEFAULT_SETTINGS);
+  const make = async (account: string, pattern: string) => {
+    const input = readInput(rows());
+    return app.createRun(domainId, `Run ${pattern}`, { ...SETTINGS, account, namePattern: `${pattern} {theme} | {number}` }, input.articles, input.skipped);
+  };
+  const a = await make('111-111-1111', 'A');
+  const b = await make('1111111111', 'B'); // the same account, typed without hyphens
+  const c = await make('222-222-2222', 'C');
+  await app.setAccountLimit('111-111-1111', 2);
+  assert.equal(await app.accountLimit('1111111111'), 2, 'the limit belongs to the account however it is typed');
+  assert.equal(await app.accountLimit('222-222-2222'), undefined);
+  const uploaded = async (id: number) => (await app.forRun(id).campaigns()).filter((x) => x.status === 'uploaded').length;
+  for (let i = 0; i < 6; i++) await tickAll(deps);
+  assert.equal((await uploaded(a)) + (await uploaded(b)), 1, 'one campaign on the shared account in the first half hour');
+  const totalC = (await app.forRun(c).campaigns()).length;
+  assert.equal(await uploaded(c), totalC, 'the run on the other account is finished');
+  const waiting = (await uploaded(a)) === 1 ? b : a;
+  assert.match((await app.forRun(waiting).run()).status, /the account's speed limit/);
+  // Every half hour one more, alternating between the two runs.
+  const order: string[] = [(await uploaded(a)) === 1 ? 'a' : 'b'];
+  for (let step = 0; step < 5; step++) {
+    const before = [await uploaded(a), await uploaded(b)];
+    await later(app, 30);
+    await tickAll(deps);
+    await tickAll(deps);
+    const after = [await uploaded(a), await uploaded(b)];
+    assert.equal(after[0] + after[1], before[0] + before[1] + 1, `step ${step}: exactly one more`);
+    order.push(after[0] > before[0] ? 'a' : 'b');
+  }
+  assert.deepEqual(order, ['a', 'b', 'a', 'b', 'a', 'b']);
+  // The limit is taken away: both runs finish.
+  await app.setAccountLimit('111-111-1111', undefined);
+  for (let i = 0; i < 3; i++) await tickAll(deps);
+  assert.equal(await uploaded(a), (await app.forRun(a).campaigns()).length);
+  assert.equal(await uploaded(b), (await app.forRun(b).campaigns()).length);
+});
+
+test('speed: a run and its account both limited, the slower one decides; campaigns from before speed control do not count', async () => {
+  const { app, ads, db, ticks } = await setup({ speed: 6 });
+  await app.setAccountLimit(SETTINGS.account, 1);
+  await ticks(6);
+  assert.equal(ads.live().length, 1);
+  await later(app, 11); // the run's own 10 minutes are over, the account's hour is not
+  await ticks(2);
+  assert.equal(ads.live().length, 1);
+  assert.match((await db.run()).status, /the account's speed limit/);
+  // A campaign with no recorded time (created before this existed) is not counted as a recent upload.
+  await app.pool.query('UPDATE campaigns SET uploaded_at = NULL');
+  await ticks(1);
+  assert.equal(ads.live().length, 2);
 });

@@ -1,14 +1,14 @@
 // The dashboard: plain server-rendered pages over node:http. One password, one signed session cookie.
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { createHmac, createHash, timingSafeEqual } from 'node:crypto';
-import type { AppDb, CampaignRow, RunDb, RunRow } from './db.ts';
+import { AppDb, type CampaignRow, type RunDb, type RunRow } from './db.ts';
 import { readInput, toCsv } from './csv.ts';
 import { reportRows } from './report.ts';
 import { cleanThemes, OTHER_THEME } from './grouping.ts';
 import { dailyCap, DAILY_SYNC_DAYS, STOPPED_STATUS } from './engine.ts';
-import { DEFAULT_SETTINGS, parseSettings, settingsToForm, type RunSettings } from './settings.ts';
+import { DEFAULT_SETTINGS, MAX_SPEED, SPEED_CHOICES, parseSettings, parseSpeed, settingsToForm, speedFor, speedOf, type RunSettings, type SpeedChoice } from './settings.ts';
 import { listProblems, loadLists, namesOf, type Lists } from './lists.ts';
-import { big, brand, dot, esc, fmtDate, fmtDay, head, icon, kv, page, pill, plural, problemsBox, ring, searchBox, settingsFields, statusChip, statusTone, tile } from './views.ts';
+import { big, brand, dot, esc, fmtDate, fmtDay, head, icon, kv, metaLine, page, pill, plural, problemsBox, ring, searchBox, settingsFields, showAccount, showDomain, statusChip, statusTone, tile } from './views.ts';
 import { log } from './log.ts';
 
 export interface WebOptions {
@@ -135,7 +135,32 @@ export function createWeb(app: AppDb, options: WebOptions): Server {
       const cap = Number((form.cap ?? '').trim());
       if (!Number.isInteger(cap) || cap < 100 || cap > 15000) return send(400, await overviewPage(listView, `Daily cap: "${form.cap}" is not a whole number from 100 to 15000 (Google's limit for the token is 15,000 a day).`));
       await app.setSetting('daily_cap', String(cap));
-      return redirect('/');
+      return redirect(form.from === 'speed' ? `/speed?msg=${encodeURIComponent(`Daily cap: ${cap.toLocaleString('en-US')} operations.`)}` : '/');
+    }
+
+    // ---------- speed ----------
+    if (path === '/speed' && method === 'GET') return send(200, await speedPage(q('msg')));
+    if (path === '/speed/run' && method === 'POST') {
+      const form = await readForm(req);
+      const run = await app.run(Number(form.run_id));
+      if (!run) throw new HttpError(404, 'Run not found');
+      const typed = (form.speed ?? '').trim();
+      const speed = typed === '' || typed === '0' ? 0 : parseSpeed(typed);
+      if (speed === undefined) return send(400, await speedPage('', `Speed of "${run.name}": "${typed}" is not a number of campaigns per hour from 0.01 to ${MAX_SPEED} (at most 2 decimals). Leave it empty for no speed limit.`));
+      await app.setRunSpeed(run.id, speed);
+      log(`run ${run.id}: speed set to ${speed || 'no limit'}`);
+      return redirect(`/speed?msg=${encodeURIComponent(`"${run.name}": ${speed > 0 ? `${speed} campaigns an hour` : 'no speed limit'}. It applies within a minute.`)}`);
+    }
+    if (path === '/speed/account' && method === 'POST') {
+      const form = await readForm(req);
+      const account = AppDb.accountKey(form.account ?? '');
+      if (account.length !== 10) throw new HttpError(400, 'Not a Google Ads account ID');
+      const typed = (form.limit ?? '').trim();
+      const limit = typed === '' || typed === '0' ? undefined : parseSpeed(typed);
+      if (typed !== '' && typed !== '0' && limit === undefined) return send(400, await speedPage('', `Limit of account ${showAccount(account)}: "${typed}" is not a number of campaigns per hour from 0.01 to ${MAX_SPEED} (at most 2 decimals). Leave it empty for no limit.`));
+      await app.setAccountLimit(account, limit);
+      log(`account ${account}: speed limit set to ${limit ?? 'none'}`);
+      return redirect(`/speed?msg=${encodeURIComponent(`Account ${showAccount(account)}: ${limit ? `at most ${limit} campaigns an hour` : 'no limit'}. It applies within a minute.`)}`);
     }
 
     // ---------- domains ----------
@@ -171,14 +196,17 @@ export function createWeb(app: AppDb, options: WebOptions): Server {
         const domain = domains.find((d) => (source ? d.id === source.domain_id : String(d.id) === q('domain')));
         if (!domain) return send(200, pickDomainPage(domains));
         const values = settingsToForm(source ? { ...DEFAULT_SETTINGS, ...source.settings } : { ...DEFAULT_SETTINGS, ...domain.defaults });
-        delete values.review; // asked on every run, never pre-filled
+        delete values.review; // asked on every run, never pre-filled (the upload speed has no field in a domain's defaults either)
         const note = source ? `Settings copied from "${source.name}". Choose the new file and check the campaign name pattern: Google does not allow two campaigns with the same name in one account.` : '';
         return send(200, runForm(domain.id, domain.name, { ...values, name: '' }, '', [], false, await loadLists(app), note));
       }
       const form = await readForm(req);
       const domain = await app.domain(Number(form.domain_id));
       if (!domain) throw new HttpError(400, 'Domain not found');
-      const { settings, problems } = parseSettings(form, true);
+      const parsed = parseSettings(form, true);
+      const settings = parsed.settings;
+      // "Check the file" works before a speed is chosen (its result shows what each speed means); "Start run" needs one.
+      const problems = form.step === 'start' ? parsed.problems : parsed.problems.filter((p) => p !== 'Upload speed: choose Gentle, Steady, Full or Custom');
       const lists = await loadLists(app);
       problems.push(...listProblems(lists, settings.countries, settings.languages));
       const name = (form.name ?? '').trim();
@@ -187,7 +215,7 @@ export function createWeb(app: AppDb, options: WebOptions): Server {
       const input = csv.trim() ? readInput(csv) : { problems: ['Articles: choose a CSV file or paste the rows'], articles: [], skipped: [] };
       for (const p of input.problems) problems.push(`Articles: ${p}`);
       const earlier = problems.length === 0 ? await app.urlsInEarlierRuns(input.articles.map((a) => a.url)) : [];
-      const summary = input.problems.length === 0 ? importSummary(input.articles.length, input.skipped, earlier) : '';
+      const summary = input.problems.length === 0 ? importSummary(input.articles.length, input.skipped, earlier) + speedSummary(input.articles, settings, await dailyCap(app)) : '';
       if (problems.length > 0 || form.step !== 'start') return send(problems.length > 0 ? 400 : 200, runForm(domain.id, domain.name, form, summary, problems, problems.length === 0, lists, ''));
       const runId = await app.createRun(domain.id, name, settings, input.articles, input.skipped);
       log(`run ${runId} created: "${name}" for ${domain.name}, ${input.articles.length} articles, ${input.skipped.length} rows not created`);
@@ -402,8 +430,8 @@ ${tile(
       .map((r) => {
         const tone = statusTone(r.status, r.waiting);
         const progress = progressOf(stats.get(r.id) ?? none);
-        return `<tr><td><div class="runcell"><span class="avatar ${avatarTone(tone)}" aria-hidden="true">${esc((r.domain_name[0] ?? '?').toUpperCase())}</span><div style="min-width:0"><a class="name" href="/runs/${r.id}">${esc(r.name)}</a>
-<div class="meta"><span>${icon('globe', 13)}${esc(r.domain_name)}</span><span>${icon('id', 13)}<span class="num">${esc(r.settings.account)}</span></span><span>${icon('cal', 13)}${fmtDay(r.created_at)}</span></div></div></div></td>
+        return `<tr><td><div class="runcell"><span class="avatar ${avatarTone(tone)}" aria-hidden="true">${esc((showDomain(r.domain_name)[0] ?? '?').toUpperCase())}</span><div style="min-width:0"><a class="name" href="/runs/${r.id}">${esc(r.name)}</a>
+<div class="meta"><span>${icon('globe', 13)}${esc(showDomain(r.domain_name))}</span><span>${icon('id', 13)}<span class="num">${esc(showAccount(r.settings.account))}</span></span><span>${icon('cal', 13)}${fmtDay(r.created_at)}</span></div></div></div></td>
 <td>${dot(r.status.length > 60 ? `${r.status.slice(0, 60)}…` : r.status, tone)}</td><td class="muted">${esc(progress.text)}</td><td class="num">${(stats.get(r.id) ?? none).articles.toLocaleString('en-US')}</td>
 <td><div class="row end nowrap"><a class="btn mini" href="/runs/${r.id}">Open</a><a class="btn mini" href="/runs/new?from=${r.id}">Duplicate</a></div></td></tr>`;
       })
@@ -412,7 +440,7 @@ ${tile(
     return page(
       'Runs',
       'runs',
-      `${head('Runs', 'Each run turns one file of articles into paused Google Ads campaigns.', `<a class="btn" href="/runs/new">${icon('plus')}New run</a>`)}
+      `${head('Runs', 'Each run turns one file of articles into paused Google Ads campaigns.', `<a class="btn" href="/runs/new">${icon('plus')}New run</a>`, { icon: 'runs', eyebrow: `${plural(runs.length, 'run')} · ${countOf('working')} in progress · ${countOf('waiting')} waiting for you` })}
 ${view.message ? `<div class="note ok">${esc(view.message)}</div>` : ''}
 ${error ? `<div class="note bad">${esc(error)}</div>` : ''}
 ${listsError ? `<div class="note warn">Google's lists of countries and languages could not be loaded yet, so the forms take codes (US, en) for now. It is tried again every 30 minutes. Reason: ${esc(listsError)}</div>` : ''}
@@ -431,9 +459,7 @@ ${
 }
 ${tile(
   `${big(used, `Google Ads operations in the last 24 hours, of ${cap.toLocaleString('en-US')}`)}
-<details style="margin-top:10px"><summary class="small" style="cursor:pointer;color:var(--accent);font-weight:600">Change the daily cap</summary>
-<form class="row" method="post" action="/settings/cap" style="margin-top:10px"><input type="text" name="cap" value="${cap}" style="width:110px" aria-label="Daily cap"><button class="quiet">Save cap</button></form>
-<p class="hint">Google allows 15,000 operations a day for the developer token, shared with every other tool on it (the display pipeline, the Faith and Kitchen services). This app only counts its own.</p></details>`,
+<p style="margin:10px 0 0"><a href="/speed" class="small" style="font-weight:600">Speed and limits ${icon('arrow', 13)}</a></p>`,
   's3',
 )}
 ${tile(
@@ -463,7 +489,7 @@ ${pages > 1 ? `<div class="pager"><span>Page ${current} of ${pages}</span><span>
     return page(
       'Domains',
       'domains',
-      `${head('Domains', 'Each domain keeps the default settings its runs start from.', `<a class="btn" href="/domains/new">${icon('plus')}Add a domain</a>`)}
+      `${head('Domains', 'Each domain keeps the default settings its runs start from.', `<a class="btn" href="/domains/new">${icon('plus')}Add a domain</a>`, { icon: 'globe', eyebrow: plural(domains.length, 'domain') })}
 <div class="bento">${tiles}${tile(domains.length === 0 ? `<div style="text-align:center"><p class="muted">No domains yet.</p><a href="/domains/new" style="font-weight:600">${icon('plus')} Add a domain</a></div>` : `<a href="/domains/new" class="row" style="font-weight:600">${icon('plus')}Add a domain</a>`, 's4 dashed')}</div>`,
     );
   }
@@ -481,7 +507,7 @@ ${pages > 1 ? `<div class="pager"><span>Page ${current} of ${pages}</span><span>
     return page(
       title,
       'domains',
-      `<form method="post" action="${action}" style="display:contents">${head(title, "Defaults for this domain's runs. Every run can change them for itself.", `<a class="btn quiet" href="/domains">Cancel</a><button>${icon('check')}Save</button>`)}${problemsBox(problems)}
+      `<form method="post" action="${action}" style="display:contents">${head(title, "Defaults for this domain's runs. Every run can change them for itself.", `<a class="btn quiet" href="/domains">Cancel</a><button>${icon('check')}Save</button>`, { icon: 'globe', eyebrow: '<a href="/domains">Domains</a> / Defaults' })}${problemsBox(problems)}
 <div class="bento">${tile(`<label for="name">Domain name</label><input type="text" id="name" name="name" value="${esc(name)}" required><p class="hint">e.g. ponly.com</p>`)}
 ${settingsFields(values, false, lists)}</div></form>`,
     );
@@ -491,7 +517,7 @@ ${settingsFields(values, false, lists)}</div></form>`,
     return page(
       'New run',
       'new',
-      `${head('New run', 'Pick the domain this list of articles belongs to.')}
+      `${head('New run', 'Pick the domain this list of articles belongs to.', '', { icon: 'plus', eyebrow: 'Step 1 of 2' })}
 <div class="bento">${
         domains.length === 0
           ? tile('<p class="muted">Add a domain first.</p><a class="btn" href="/domains/new">Add a domain</a>', 's6')
@@ -516,11 +542,122 @@ ${
 }`);
   }
 
+  // Google Ads operations one upload of these articles needs: 1 per ad, 1 per keyword, 1 per ad group, 5 per campaign
+  // (budget, campaign, one country, one language, one label; more countries, languages or labels add a few).
+  function operationsFor(articles: number, keywords: number, adGroups: number, campaigns: number, settings: RunSettings): number {
+    const perCampaign = 2 + settings.countries.length + settings.languages.length + settings.labels.length;
+    return articles + keywords + adGroups + campaigns * perCampaign;
+  }
+
+  const days = (n: number) => (n < 1 ? `${Math.max(1, Math.round(n * 24))} hours` : `${n < 10 ? n.toFixed(1) : Math.round(n)} days`);
+
+  // After "Check the file": what each speed choice means for this file. All of it is an estimate.
+  function speedSummary(articles: { keywords: string[] }[], settings: RunSettings, cap: number): string {
+    const adsPerCampaign = settings.adsPerAdGroup * settings.adGroupsPerCampaign;
+    const adGroups = Math.ceil(articles.length / settings.adsPerAdGroup);
+    const campaigns = Math.max(1, Math.ceil(adGroups / settings.adGroupsPerCampaign));
+    const keywords = articles.reduce((n, a) => n + new Set(a.keywords.map((k) => k.toLowerCase())).size, 0);
+    const operations = operationsFor(articles.length, keywords, adGroups, campaigns, settings);
+    const capDays = operations / cap;
+    const capRate = campaigns / (capDays * 24); // campaigns an hour the daily cap allows
+    const row = (label: string, rate: number) => {
+      const real = Math.min(rate || Infinity, capRate);
+      const perDay = Math.min(articles.length, Math.round(real * 24 * (articles.length / campaigns)));
+      return `<tr><td><b>${label}</b></td><td class="num">${rate > 0 ? rate : 'no limit'}</td><td class="num">${perDay.toLocaleString('en-US')}</td><td>${days(campaigns / (real * 24))}${rate > capRate ? ' <span class="muted">(the daily cap is slower than this speed)</span>' : ''}</td></tr>`;
+    };
+    return tile(`<h2>What each upload speed means for this file</h2>
+<p class="muted small" style="margin:0 0 10px">Estimate: at least ${campaigns.toLocaleString('en-US')} campaigns of up to ${adsPerCampaign} ads, about ${operations.toLocaleString('en-US')} Google Ads operations (${(operations / articles.length).toFixed(1)} per article). The daily cap of ${cap.toLocaleString('en-US')} operations, shared by all runs, allows about ${capRate.toFixed(1)} campaigns an hour.</p>
+<div class="scroll"><table><thead><tr><th>Choice</th><th class="num">Campaigns an hour</th><th class="num">Ads a day</th><th>Time to upload everything</th></tr></thead><tbody>
+${row('Gentle', speedFor(SPEED_CHOICES.gentle.adsPerDay, adsPerCampaign))}${row('Steady', speedFor(SPEED_CHOICES.steady.adsPerDay, adsPerCampaign))}${row('Full', 0)}</tbody></table></div>`);
+  }
+
+  async function speedPage(message: string, error = ''): Promise<string> {
+    const rows = await app.speedRows();
+    const used = await app.opsLast24h();
+    const cap = await dailyCap(app);
+    const quotaUntil = await app.getSetting('google_quota_until');
+    const waitingQuota = quotaUntil && Date.parse(quotaUntil) > Date.now();
+    // Uploading now: the worker is creating this run's campaigns (not stopped, not waiting for a confirmation or an approval).
+    const uploading = (r: (typeof rows)[number]) => r.pending > 0 && !r.stopped && /^Uploading/.test(r.status);
+    // Accounts, by their 10 digits.
+    const accounts = new Map<string, typeof rows>();
+    for (const r of rows) {
+      const key = AppDb.accountKey(r.settings.account);
+      if (key.length === 10) accounts.set(key, [...(accounts.get(key) ?? []), r]);
+    }
+    const limits = new Map<string, number | undefined>();
+    for (const key of accounts.keys()) limits.set(key, await app.accountLimit(key));
+    const opsPerCampaign = (r: (typeof rows)[number]) => (r.campaigns > 0 ? operationsFor(r.articles, r.keywords, r.ad_groups, r.campaigns, r.settings) / r.campaigns : 0);
+    const adsPerCampaign = (r: (typeof rows)[number]) => (r.campaigns > 0 ? r.articles / r.campaigns : r.settings.adsPerAdGroup * r.settings.adGroupsPerCampaign);
+
+    const accountRows = [...accounts.entries()]
+      .map(([key, runs]) => {
+        const limit = limits.get(key);
+        const active = runs.filter(uploading);
+        const sample = active[0] ?? runs[0];
+        const size = adsPerCampaign(sample);
+        const steady = speedFor(SPEED_CHOICES.steady.adsPerDay, size);
+        return `<tr><td><span class="num" style="font-weight:600">${esc(showAccount(key))}</span><div class="muted small">${plural(runs.length, 'run')}${active.length > 0 ? ` · uploading now: ${active.map((r) => esc(r.name)).join(', ')}` : ''}</div></td>
+<td class="num">${runs.reduce((n, r) => n + r.last_hour, 0)}</td><td class="num">${runs.reduce((n, r) => n + r.last_day, 0)}</td>
+<td><form class="row nowrap" method="post" action="/speed/account"><input type="hidden" name="account" value="${key}"><input type="text" name="limit" value="${limit ?? ''}" placeholder="not set" aria-label="Limit for account ${esc(showAccount(key))}, campaigns per hour" style="width:110px"><button class="mini">Save</button></form>
+<div class="muted small" style="margin-top:4px">${limit ? `About ${Math.round(limit * 24 * size).toLocaleString('en-US')} ads a day at ${Math.round(size)} ads per campaign.` : 'Not set: only the runs&#39; own speeds apply.'} Steady would be ${steady}.</div></td></tr>`;
+      })
+      .join('');
+
+    const runRows = rows
+      .filter((r) => r.pending > 0)
+      .map((r) => {
+        const speed = speedOf(r.settings);
+        const key = AppDb.accountKey(r.settings.account);
+        const limit = limits.get(key);
+        const sharing = Math.max(1, (accounts.get(key) ?? []).filter((x) => uploading(x) || x.id === r.id).length);
+        const per = opsPerCampaign(r);
+        const capRate = per > 0 ? cap / 24 / per : Infinity;
+        const rates: [number, string][] = [[speed > 0 ? speed : Infinity, "the run's speed"], [limit ? limit / sharing : Infinity, sharing > 1 ? `the account's limit, shared by ${sharing} runs` : "the account's limit"], [capRate, 'the daily cap']];
+        const [rate, by] = rates.sort((x, y) => x[0] - y[0])[0];
+        const finish = r.stopped ? 'stopped' : !uploading(r) ? `not uploading yet; then about ${Number.isFinite(rate) && rate > 0 ? days(r.pending / (rate * 24)) : '?'} <span class="muted">(${by})</span>` : Number.isFinite(rate) && rate > 0 ? `about ${days(r.pending / (rate * 24))} <span class="muted">(${by})</span>` : 'unknown';
+        return `<tr><td><a href="/runs/${r.id}" style="font-weight:600;color:var(--text)">${esc(r.name)}</a><div class="muted small">${esc(showDomain(r.domain_name))} · <span class="num">${esc(showAccount(r.settings.account))}</span> · ${esc(r.status.length > 70 ? `${r.status.slice(0, 70)}…` : r.status)}</div></td>
+<td class="num">${r.pending.toLocaleString('en-US')} of ${r.campaigns.toLocaleString('en-US')}</td><td class="num">${r.last_hour}</td><td class="num">${r.last_day}</td>
+<td><form class="row nowrap" method="post" action="/speed/run"><input type="hidden" name="run_id" value="${r.id}"><input type="text" name="speed" value="${speed > 0 ? speed : ''}" placeholder="no limit" aria-label="Speed of ${esc(r.name)}, campaigns per hour" style="width:110px"><button class="mini">Save</button></form>
+<div class="muted small" style="margin-top:4px">${speed > 0 ? `About ${Math.round(speed * 24 * adsPerCampaign(r)).toLocaleString('en-US')} ads a day.` : 'No speed limit.'} Gentle ${speedFor(SPEED_CHOICES.gentle.adsPerDay, adsPerCampaign(r))}, Steady ${speedFor(SPEED_CHOICES.steady.adsPerDay, adsPerCampaign(r))}.</div></td>
+<td>${finish}</td></tr>`;
+      })
+      .join('');
+    const lastHour = rows.reduce((n, r) => n + r.last_hour, 0);
+    const lastDay = rows.reduce((n, r) => n + r.last_day, 0);
+    return page(
+      'Speed',
+      'speed',
+      `${head('Speed', 'How fast campaigns are created in Google Ads: per run, per account, and the daily cap.', '', { icon: 'gauge', eyebrow: `${plural(rows.filter(uploading).length, 'run')} uploading` })}
+${message ? `<div class="note ok">${esc(message)}</div>` : ''}${error ? `<div class="note bad">${esc(error)}</div>` : ''}
+${waitingQuota ? `<div class="note warn">Google's daily API limit for the developer token is used up. Uploads resume at ${esc(fmtDate(quotaUntil))}.</div>` : ''}
+<div class="bento">
+${tile(big(lastHour, 'Campaigns created in the last hour, all runs'), 's3')}${tile(big(lastDay, 'Campaigns created in the last 24 hours'), 's3')}
+${tile(
+  `<div class="row between"><h2 style="margin:0">Google Ads operations, last 24 hours</h2><span class="num" style="font-weight:600">${used.toLocaleString('en-US')} of ${cap.toLocaleString('en-US')}</span></div>
+<div class="bar" role="img" aria-label="${Math.round((100 * used) / cap)} percent of the daily cap used" style="margin-top:14px"><i style="width:${Math.min(100, (100 * used) / cap)}%"></i></div>
+<form class="row" method="post" action="/settings/cap" style="margin-top:14px"><input type="hidden" name="from" value="speed"><label for="cap" style="margin:0">Daily cap</label><input type="text" id="cap" name="cap" value="${cap}" style="width:110px"><button class="mini">Save cap</button></form>
+<p class="hint">Google allows 15,000 operations a day for the developer token, shared with every other tool on it (the display pipeline, the Faith and Kitchen services). This app only counts its own. When the cap is reached, uploads wait and carry on later.</p>`,
+  's6',
+)}
+${tile(
+  `<h2>Runs with campaigns still to upload</h2>${runRows ? `<div class="scroll"><table><thead><tr><th>Run</th><th class="num">Campaigns to go</th><th class="num">Last hour</th><th class="num">Last 24 h</th><th>Speed (campaigns an hour)</th><th>Time left (estimate)</th></tr></thead><tbody>${runRows}</tbody></table></div>` : '<p class="muted" style="margin:0">No run has campaigns waiting to be uploaded.</p>'}
+<p class="hint">A run never goes faster than its own speed. Campaigns are spaced evenly: 2 an hour is one about every 30 minutes. A change applies within a minute, also while the run uploads. Empty means no speed limit.</p>`,
+  'tight',
+)}
+${tile(
+  `<h2>Accounts</h2>${accountRows ? `<div class="scroll"><table><thead><tr><th>Account</th><th class="num">Last hour</th><th class="num">Last 24 h</th><th>Limit (campaigns an hour, all runs together)</th></tr></thead><tbody>${accountRows}</tbody></table></div>` : '<p class="muted" style="margin:0">No account has a run yet.</p>'}
+<p class="hint">An account's limit is shared by every run on that account; when several upload at once they take turns. It covers creating campaigns only: pause, enable, refresh and delete are not slowed. Counts start with campaigns created after speed control was added.</p>`,
+  'tight',
+)}</div>`,
+    );
+  }
+
   function runForm(domainId: number, domainName: string, values: Form, summary: string, problems: string[], checked: boolean, lists: Lists | undefined, note: string): string {
     return page(
       'New run',
       'new',
-      `${head(`New run for ${domainName}`, "Upload the articles, set this run's options, check the file, then start.")}${note ? `<div class="note">${esc(note)}</div>` : ''}${problemsBox(problems)}
+      `${head(`New run for ${showDomain(domainName)}`, "Upload the articles, set this run's options, check the file, then start.", '', { icon: 'plus', eyebrow: '<a href="/runs/new">New run</a> / Step 2 of 2' })}${note ? `<div class="note">${esc(note)}</div>` : ''}${problemsBox(problems)}
 <form method="post" action="/runs/new" id="run" style="display:contents"><input type="hidden" name="domain_id" value="${domainId}">
 <div class="bento">${summary}
 ${tile(
@@ -530,6 +667,13 @@ ${tile(
 )}
 ${tile(`<h2>Run</h2><div class="kv" style="border-top:0;padding-top:0"><span>Domain</span><span>${esc(domainName)}</span></div><div style="margin-top:12px"><label for="name">Run name</label><input type="text" id="name" name="name" value="${esc(values.name ?? '')}" required><p class="hint">For your own reference, e.g. "Kitchen batch 2".</p></div>`, 's4')}
 ${settingsFields(values, true, lists)}
+${tile(
+  `<h2>Upload speed</h2><div class="radio">${(Object.keys(SPEED_CHOICES) as SpeedChoice[])
+    .map((key) => `<label><input type="radio" name="speedChoice" value="${key}"${values.speedChoice === key ? ' checked' : ''} required> <span><b>${SPEED_CHOICES[key].label}</b>: ${SPEED_CHOICES[key].hint}</span></label>`)
+    .join('')}</div>
+<div style="margin-top:12px;max-width:320px"><label for="speedCustom">Custom speed (campaigns per hour)</label><input type="text" id="speedCustom" name="speedCustom" value="${esc(values.speedCustom ?? '')}" placeholder="e.g. 2 or 0.5"><p class="hint">Only read when Custom is chosen.</p></div>
+<p class="hint">How fast this run's campaigns are created in Google Ads, spaced evenly. Asked on every run; there is no default. You can change it later on the Speed page, also while the run uploads. "Check the file" shows what each choice means for this file.</p>`,
+)}
 ${tile(
   `<div class="row between"><div style="min-width:0;flex:1"><div class="lbl">${checked ? 'Ready to start' : 'Before you start'}</div><div class="title2" style="font-size:18px">${checked ? 'Checked. Starting creates the run; nothing reaches Google Ads until the upload step.' : 'Check the file first; then "Start run" becomes available.'}</div></div>
 <div class="row"><button name="step" value="check" class="white">${icon('check')}Check the file</button><button name="step" value="start" class="white"${checked ? '' : ' disabled title="Check the file first"'}>${icon('play', 14)}Start run</button></div></div>`,
@@ -791,7 +935,7 @@ ${shown.length === 0 ? '<p class="muted" style="margin:12px 14px">No campaign ma
 ${group('Account and naming', [['Ad account', s.account], ['Labels', s.labels.join(', ')], ['Campaign name pattern', s.namePattern], ['Numbering', s.numbering]], 's6')}
 ${group('Bidding and budget', [['Bidding', `Maximize Clicks, max CPC ₹${s.maxCpc}`], ['Daily budget per campaign', `₹${s.budget}`]], 's6')}
 ${group('Targeting', [['Countries (presence)', namesOf(lists?.countries, s.countries, 'Worldwide (no location targeting)')], ['Languages', namesOf(lists?.languages, s.languages)], ['Match type', s.matchType]], 's4')}
-${group('Structure', [['Ads per ad group', String(s.adsPerAdGroup)], ['Ad groups per campaign', String(s.adGroupsPerCampaign)], ['Pilot', s.pilot > 0 ? `${s.pilot} campaigns` : 'none']], 's4')}
+${group('Structure', [['Ads per ad group', String(s.adsPerAdGroup)], ['Ad groups per campaign', String(s.adGroupsPerCampaign)], ['Pilot', s.pilot > 0 ? `${s.pilot} campaigns` : 'none'], ['Upload speed', speedOf(s) > 0 ? `${speedOf(s)} campaigns an hour` : 'no speed limit (daily cap only)']], 's4')}
 ${group('Copy and review', [['Model', s.model], ['Copy instructions', s.copyRules || 'default rules'], ['Review before publishing', s.review ? 'yes' : 'no']], 's4')}
 ${tile(
   `<div class="row between"><div style="min-width:0;flex:1"><h2 style="margin:0">Daily sync</h2><p class="muted small" style="margin:4px 0 0">Daily sync of Google's review results: <b>${dailyOn ? 'on' : 'off'}</b>${dailyOn ? ` (once a day, for ${DAILY_SYNC_DAYS} days after the last upload)` : ''}. "Refresh now" works either way.${state.last_sync ? ` Last fetched ${fmtDate(state.last_sync)}.` : ''}</p></div>
@@ -799,13 +943,13 @@ ${tile(
   's8',
 )}
 ${tile(`<h2 style="margin:0">Use these settings again</h2><p class="muted small" style="margin:4px 0 12px">Opens New run with everything above filled in.</p><a class="btn quiet" href="/runs/new?from=${run.id}">${icon('copy')}Duplicate run</a>`, 's4')}
-${tile('<p class="muted small" style="margin:0">Settings are fixed once a run starts. To change them, duplicate the run.</p>', 'tight')}</div>`;
+${tile('<p class="muted small" style="margin:0">Settings are fixed once a run starts, except the upload speed, which you change on the <a href="/speed">Speed page</a>. To change the others, duplicate the run.</p>', 'tight')}</div>`;
     }
 
     return page(
       run.name,
       'runs',
-      `${head(run.name, `${esc(domain?.name ?? '')} · account ${esc(s.account)} · created ${fmtDate(run.created_at)}`, menu)}
+      `${head(run.name, metaLine([['globe', esc(showDomain(domain?.name ?? ''))], ['id', `account <span class="num">${esc(showAccount(s.account))}</span>`], ['cal', `created ${fmtDate(run.created_at)}`]]), menu, { letter: (showDomain(domain?.name ?? '?')[0] ?? '?').toUpperCase(), tone: avatarTone(statusTone(run.status, run.waiting)), eyebrow: `<a href="/">Runs</a> / Run ${run.id}` })}
 ${view.message ? `<div class="note ok">${esc(view.message)}</div>` : ''}
 ${deleting ? `<div class="note warn">This run is being deleted${state.delete_requested === 'remove' ? ', and its campaigns are being removed from Google Ads' : ''}. It disappears from the list within a minute.</div>` : ''}
 ${tabs}
@@ -845,14 +989,14 @@ ${inAds ? `<label class="choice"><input type="radio" name="scope" value="remove"
   async function reviewPage(run: RunRow, view: RunView): Promise<string> {
     const db = app.forRun(run.id);
     const state = await db.state();
-    const back = `<a href="/runs/${run.id}">← Back to the run</a>`;
+    const crumb = `<a href="/">Runs</a> / <a href="/runs/${run.id}">${esc(run.name)}</a>`;
     if (run.waiting === 'themes') {
       const proposed: string[] = JSON.parse(state.themes_proposed ?? '[]').filter((t: string) => t !== OTHER_THEME);
       const count = (await db.counts()).articles;
       return page(
         'Confirm themes',
         'runs',
-        `${back}${head('Confirm the themes', `${esc(run.name)} · ${count.toLocaleString('en-US')} articles`)}
+        `${head('Confirm the themes', `${count.toLocaleString('en-US')} articles. Nothing has been sent to Google Ads yet.`, `<a class="btn quiet" href="/runs/${run.id}">Back to the run</a>`, { icon: 'check', eyebrow: crumb })}
 <form method="post" action="/runs/${run.id}/action" style="display:contents"><input type="hidden" name="action" value="confirm_themes">
 <div class="bento">
 ${tile(
@@ -898,7 +1042,7 @@ ${tile('<p class="muted small" style="margin:0">A campaign never mixes themes. N
     return page(
       'Review',
       'runs',
-      `${back}${head('Review and approve', `${esc(run.name)} · ${counts.campaigns.toLocaleString('en-US')} campaigns · ${counts.articles.toLocaleString('en-US')} ads · read-only`)}
+      `${head('Review and approve', `${counts.campaigns.toLocaleString('en-US')} campaigns · ${counts.articles.toLocaleString('en-US')} ads · read-only`, `<a class="btn quiet" href="/runs/${run.id}">Back to the run</a>`, { icon: 'check', eyebrow: crumb })}
 <div class="bento">
 ${tile(big(counts.campaigns, 'Campaigns'), 's2')}${tile(big(adGroups, 'Ad groups'), 's2')}${tile(big(counts.copy_done, 'Ads'), 's2')}${tile(big(counts.copy_failed, 'Articles with no ad copy', counts.copy_failed > 0 ? 'bad' : ''), 's2')}
 ${tile(

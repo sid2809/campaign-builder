@@ -85,13 +85,13 @@ test('full flow through the dashboard: domain, run with review and pilot, confir
   const form = await (await get(`/runs/new?domain=${domain.id}`)).text();
   assert.match(form, /value="197-000-0000"/);
   assert.doesNotMatch(form, /name="review" value="(yes|no)" checked/);
-  const noReview = await post('/runs/new', { ...RUN_FORM, review: '', domain_id: String(domain.id), csv: CSV, step: 'start' });
+  const noReview = await post('/runs/new', { speedChoice: 'full', ...RUN_FORM, review: '', domain_id: String(domain.id), csv: CSV, step: 'start' });
   assert.equal(noReview.status, 400);
   assert.match(await noReview.text(), /Review before publishing: choose yes or no/);
   assert.equal((await app.runs()).length, 0);
 
   // Check the file: summary with the rows that can't become an ad; nothing is created yet.
-  const check = await post('/runs/new', { ...RUN_FORM, review: 'yes', domain_id: String(domain.id), csv: CSV, step: 'check' });
+  const check = await post('/runs/new', { speedChoice: 'full', ...RUN_FORM, review: 'yes', domain_id: String(domain.id), csv: CSV, step: 'check' });
   const checkText = await check.text();
   assert.equal(check.status, 200);
   assert.match(checkText, /<b>3<\/b> articles will become ads/);
@@ -100,7 +100,7 @@ test('full flow through the dashboard: domain, run with review and pilot, confir
   assert.match(checkText, /missing title/);
   assert.equal((await app.runs()).length, 0);
 
-  const started = await post('/runs/new', { ...RUN_FORM, review: 'yes', domain_id: String(domain.id), csv: CSV, step: 'start' });
+  const started = await post('/runs/new', { speedChoice: 'full', ...RUN_FORM, review: 'yes', domain_id: String(domain.id), csv: CSV, step: 'start' });
   assert.equal(started.status, 303);
   const runPath = started.headers.get('location')!;
   const [run] = await app.runs();
@@ -187,7 +187,7 @@ test('full flow through the dashboard: domain, run with review and pilot, confir
   assert.equal(rows[1][10], 'APPROVED (REVIEWED)');
 
   // A second run with a URL of the first: allowed, with a warning.
-  const again = await post('/runs/new', { ...RUN_FORM, name: 'Second', review: 'no', domain_id: String(domain.id), csv: 'URL,Title,Keyword\nhttps://example.com/cake-1/,Cake,cake', step: 'check' });
+  const again = await post('/runs/new', { speedChoice: 'full', ...RUN_FORM, name: 'Second', review: 'no', domain_id: String(domain.id), csv: 'URL,Title,Keyword\nhttps://example.com/cake-1/,Cake,cake', step: 'check' });
   assert.match(await again.text(), /Warning: 1 URLs are already in an earlier run/);
 
   // The overview lists the run and the operations used; the cap can be changed.
@@ -205,7 +205,7 @@ test('text from the file is shown as text, never as HTML', async () => {
   await post('/domains/new', { ...settingsToForm(DEFAULT_SETTINGS), name: '<b>x</b>.com' });
   const [domain] = await app.domains();
   const csv = 'URL,Title,Keyword\nhttps://example.com/a/,"<script>alert(1)</script>","chicken <img src=x>"';
-  const started = await post('/runs/new', { ...RUN_FORM, name: '<i>run</i>', review: 'no', domain_id: String(domain.id), csv, step: 'start' });
+  const started = await post('/runs/new', { speedChoice: 'full', ...RUN_FORM, name: '<i>run</i>', review: 'no', domain_id: String(domain.id), csv, step: 'start' });
   const runPath = started.headers.get('location')!;
   await ticks(4);
   // Without review the run never waits, so the review address leads to the run's "Ad copy" tab.
@@ -227,14 +227,27 @@ test('CSV reading and writing', () => {
 });
 
 test('settings form: every wrong value is reported, nothing is corrected silently', () => {
-  const good = parseSettings({ ...settingsToForm({ ...DEFAULT_SETTINGS, account: '197-844-9758', labels: ['A', 'B'] }), review: 'no' }, true);
+  const good = parseSettings({ ...settingsToForm({ ...DEFAULT_SETTINGS, account: '197-844-9758', labels: ['A', 'B'] }), review: 'no', speedChoice: 'steady' }, true);
   assert.deepEqual(good.problems, []);
+  // Steady is about 2,000 ads a day: with the default 3 x 4 = 12 ads per campaign that is 6.94 campaigns an hour.
+  assert.equal(good.settings.speed, 6.94);
+  // A run has no default speed: leaving it out is a problem, and so is a custom speed that is not a number.
+  const noSpeed = parseSettings({ ...settingsToForm({ ...DEFAULT_SETTINGS, account: '197-844-9758', labels: ['A'] }), review: 'no' }, true);
+  assert.deepEqual(noSpeed.problems, ['Upload speed: choose Gentle, Steady, Full or Custom']);
+  const speeds = (choice: string, custom = '', extra: Record<string, string> = {}) => parseSettings({ ...settingsToForm({ ...DEFAULT_SETTINGS, account: '197-844-9758', labels: ['A'] }), review: 'no', speedChoice: choice, speedCustom: custom, ...extra }, true);
+  assert.equal(speeds('gentle', '', { adsPerAdGroup: '3', adGroupsPerCampaign: '15' }).settings.speed, 0.93);
+  assert.equal(speeds('steady', '', { adsPerAdGroup: '3', adGroupsPerCampaign: '15' }).settings.speed, 1.85);
+  assert.equal(speeds('full').settings.speed, 0);
+  assert.equal(speeds('custom', '2.5').settings.speed, 2.5);
+  for (const wrong of ['', 'fast', '0', '-1', '1001', '1.234']) assert.match(speeds('custom', wrong).problems.join(), /Upload speed: .* is not a number of campaigns per hour/, wrong);
+  // A domain's defaults carry no speed.
+  assert.equal(parseSettings({ ...settingsToForm({ ...DEFAULT_SETTINGS, account: '197-844-9758', labels: ['A'] }), review: 'no', speedChoice: 'steady' }, false).settings.speed, 0);
   assert.deepEqual(good.settings.labels, ['A', 'B']);
   assert.equal(good.settings.review, false);
   const bad = parseSettings({ account: '12', labels: '', namePattern: 'x', numbering: '', maxCpc: 'abc', budget: '0', countries: 'usa', languages: 'english', matchType: 'x', adsPerAdGroup: '4', adGroupsPerCampaign: '0', pilot: '-1', model: 'gpt', review: '' }, true);
-  assert.equal(bad.problems.length, 14, bad.problems.join('\n'));
+  assert.equal(bad.problems.length, 15, bad.problems.join('\n'));
   // No country is allowed: it means worldwide.
-  const worldwide = parseSettings({ ...settingsToForm({ ...DEFAULT_SETTINGS, account: '197-844-9758', labels: ['A'], countries: [] }), review: 'no' }, true);
+  const worldwide = parseSettings({ ...settingsToForm({ ...DEFAULT_SETTINGS, account: '197-844-9758', labels: ['A'], countries: [] }), review: 'no', speedChoice: 'full' }, true);
   assert.deepEqual(worldwide.problems, []);
   assert.deepEqual(worldwide.settings.countries, []);
 });
@@ -285,11 +298,11 @@ test('countries and languages: Google\'s lists are loaded once and offered by na
   const world = (await app.domains()).find((d) => d.name === 'world.com')!;
   assert.deepEqual(world.defaults.countries, []);
   assert.match(await (await get(`/runs/new?domain=${world.id}`)).text(), /data-empty="Worldwide \(no country selected\)"[\s\S]*name="countries" value=""/);
-  const worldRun = await post('/runs/new', { ...settingsToForm(world.defaults), name: 'World', review: 'yes', domain_id: String(world.id), csv: 'URL,Title,Keyword\nhttps://world.com/1/,Chicken,chicken', step: 'start' });
+  const worldRun = await post('/runs/new', { speedChoice: 'full', ...settingsToForm(world.defaults), name: 'World', review: 'yes', domain_id: String(world.id), csv: 'URL,Title,Keyword\nhttps://world.com/1/,Chicken,chicken', step: 'start' });
   assert.match(await (await get(`${worldRun.headers.get('location')!}?tab=settings`)).text(), /Worldwide \(no location targeting\)/);
 
   // A run with those settings: names on the run page, and Google gets both countries and both languages.
-  const started = await post('/runs/new', { ...settingsToForm(domain.defaults), name: 'Names', review: 'no', domain_id: String(domain.id), csv: 'URL,Title,Keyword\nhttps://a.com/1/,Chicken,chicken', step: 'start' });
+  const started = await post('/runs/new', { speedChoice: 'full', ...settingsToForm(domain.defaults), name: 'Names', review: 'no', domain_id: String(domain.id), csv: 'URL,Title,Keyword\nhttps://a.com/1/,Chicken,chicken', step: 'start' });
   const runPath = started.headers.get('location')!;
   await ticks(4);
   const text = await (await get(runPath)).text();
@@ -305,7 +318,7 @@ test('daily sync can be turned off per run; "Refresh now" still works', async ()
   await login();
   await post('/domains/new', { ...settingsToForm({ ...DEFAULT_SETTINGS, account: '197-000-0000', labels: ['L'] }), name: 'a.com' });
   const [domain] = await app.domains();
-  const started = await post('/runs/new', { ...settingsToForm(domain.defaults), name: 'Sync', review: 'no', domain_id: String(domain.id), csv: 'URL,Title,Keyword\nhttps://a.com/1/,Chicken,chicken', step: 'start' });
+  const started = await post('/runs/new', { speedChoice: 'full', ...settingsToForm(domain.defaults), name: 'Sync', review: 'no', domain_id: String(domain.id), csv: 'URL,Title,Keyword\nhttps://a.com/1/,Chicken,chicken', step: 'start' });
   const runPath = started.headers.get('location')!;
   const db = app.forRun(1);
   await ticks(4);
@@ -347,7 +360,7 @@ async function uploadedRun() {
   const [domain] = await ctx.app.domains();
   const lines = ['URL,Title,Keyword'];
   for (let i = 0; i < 12; i++) lines.push(`https://example.com/${i % 2 ? 'cake' : 'chicken'}-${i}/,${i % 2 ? 'Cake' : 'Chicken'} dish ${i},"${i % 2 ? 'cake' : 'chicken'} recipe ${i}"`);
-  const started = await ctx.post('/runs/new', { ...settingsToForm({ ...domain.defaults, adsPerAdGroup: 3, adGroupsPerCampaign: 1 }), name: 'Buttons', review: 'no', domain_id: String(domain.id), csv: lines.join('\n'), step: 'start' });
+  const started = await ctx.post('/runs/new', { speedChoice: 'full', ...settingsToForm({ ...domain.defaults, adsPerAdGroup: 3, adGroupsPerCampaign: 1 }), name: 'Buttons', review: 'no', domain_id: String(domain.id), csv: lines.join('\n'), step: 'start' });
   const runPath = started.headers.get('location')!;
   const db = ctx.app.forRun(Number(runPath.split('/').pop()));
   await ctx.ticks(5);
@@ -477,7 +490,7 @@ test('a run that is still working cannot be deleted until it is stopped', async 
   await login();
   await post('/domains/new', { ...settingsToForm(DEFAULT_SETTINGS), name: 'example.com' });
   const [domain] = await app.domains();
-  const started = await post('/runs/new', { ...RUN_FORM, review: 'yes', domain_id: String(domain.id), csv: CSV, step: 'start' });
+  const started = await post('/runs/new', { speedChoice: 'full', ...RUN_FORM, review: 'yes', domain_id: String(domain.id), csv: CSV, step: 'start' });
   const runPath = started.headers.get('location')!;
   await ticks(3);
   assert.equal((await app.run(1))!.waiting, 'themes');
@@ -520,4 +533,85 @@ test('every page carries the new name and the theme switch; the old name is gone
     assert.match(text, /data-set-theme="dark"/, path);
     assert.doesNotMatch(text, /Campaign Builder/, path);
   }
+});
+
+test('new run: the file can be checked before a speed is chosen, the check shows what each speed means, and Start needs a choice', async () => {
+  const { app, post, login } = await start();
+  await login();
+  await post('/domains/new', { ...settingsToForm({ ...DEFAULT_SETTINGS, account: '197-000-0000', labels: ['L'] }), name: 'example.com' });
+  const [domain] = await app.domains();
+  const lines = ['URL,Title,Keyword'];
+  for (let i = 0; i < 90; i++) lines.push(`https://example.com/a-${i}/,Dish ${i},"keyword ${i}, other keyword ${i}"`);
+  const form = { ...settingsToForm({ ...domain.defaults, adsPerAdGroup: 3, adGroupsPerCampaign: 15 }), name: 'Speedy', review: 'no', domain_id: String(domain.id), csv: lines.join('\n') };
+  const checked = await post('/runs/new', { ...form, step: 'check' });
+  assert.equal(checked.status, 200);
+  const text = await checked.text();
+  assert.match(text, /What each upload speed means for this file/);
+  // 90 articles, 180 keywords, 30 ad groups, 2 campaigns x 5 = 310 operations; Gentle is 0.93 and Steady 1.85 campaigns an hour at 45 ads.
+  assert.match(text, /at least 2 campaigns of up to 45 ads, about 310 Google Ads operations \(3\.4 per article\)/);
+  assert.match(text, /<b>Gentle<\/b><\/td><td class="num">0\.93<\/td>/);
+  assert.match(text, /<b>Steady<\/b><\/td><td class="num">1\.85<\/td>/);
+  assert.match(text, /<b>Full<\/b><\/td><td class="num">no limit<\/td>/);
+  assert.doesNotMatch(text, /name="speedChoice" value="\w+" checked/, 'no speed is chosen for you');
+  // Start without a choice: refused, nothing created.
+  const refused = await post('/runs/new', { ...form, step: 'start' });
+  assert.equal(refused.status, 400);
+  assert.match(await refused.text(), /Upload speed: choose Gentle, Steady, Full or Custom/);
+  assert.equal((await app.runs()).length, 0);
+  const started = await post('/runs/new', { ...form, step: 'start', speedChoice: 'steady' });
+  assert.equal(started.status, 303);
+  assert.equal((await app.runs())[0].settings.speed, 1.85);
+  const custom = await post('/runs/new', { ...form, name: 'Custom', step: 'start', speedChoice: 'custom', speedCustom: '0.5' });
+  assert.equal(custom.status, 303);
+  assert.equal((await app.runs())[0].settings.speed, 0.5);
+});
+
+test('Speed page: shows every uploading run and account, and sets a run\'s speed, an account\'s limit and the daily cap', async () => {
+  const { app, get, post, login, ticks, ads } = await start();
+  await login();
+  await post('/domains/new', { ...settingsToForm({ ...DEFAULT_SETTINGS, account: '197-000-0000', labels: ['L'] }), name: 'https://example.com/' });
+  const [domain] = await app.domains();
+  const lines = ['URL,Title,Keyword'];
+  for (let i = 0; i < 24; i++) lines.push(`https://example.com/${i % 2 ? 'cake' : 'chicken'}-${i}/,${i % 2 ? 'Cake' : 'Chicken'} dish ${i},"${i % 2 ? 'cake' : 'chicken'} recipe ${i}"`);
+  const started = await post('/runs/new', { ...settingsToForm({ ...domain.defaults, adsPerAdGroup: 3, adGroupsPerCampaign: 1 }), name: 'Paced', review: 'no', speedChoice: 'custom', speedCustom: '2', domain_id: String(domain.id), csv: lines.join('\n'), step: 'start' });
+  const runPath = started.headers.get('location')!;
+  await ticks(5);
+  assert.equal(ads.live().length, 1);
+  let page = await (await get('/speed')).text();
+  assert.match(page, /Paced<\/a>/);
+  assert.match(page, /example\.com · <span class="num">197-000-0000<\/span>/, 'the domain is shown without https:// and the account with hyphens');
+  assert.match(page, /<td class="num">7 of 8<\/td><td class="num">1<\/td><td class="num">1<\/td>/);
+  assert.match(page, /name="speed" value="2"/);
+  assert.match(page, /About 144 ads a day\./);
+  assert.match(page, /about 4 hours <span class="muted">\(the run's speed\)<\/span>/);
+  assert.match(page, /name="limit" value="" placeholder="not set"/);
+  // The run page says it too.
+  assert.match(await (await get(`${runPath}?tab=settings`)).text(), /Upload speed<\/span><span>2 campaigns an hour/);
+
+  // A wrong value changes nothing and says why.
+  const wrong = await post('/speed/run', { run_id: '1', speed: 'fast' });
+  assert.equal(wrong.status, 400);
+  assert.match(await wrong.text(), /Speed of &quot;Paced&quot;: &quot;fast&quot; is not a number of campaigns per hour/);
+  assert.equal((await app.run(1))!.settings.speed, 2);
+  // An account limit slower than the run: it now decides.
+  const limited = await post('/speed/account', { account: '197-000-0000', limit: '0.5' });
+  assert.match(decodeURIComponent(limited.headers.get('location')!), /Account 197-000-0000: at most 0\.5 campaigns an hour/);
+  page = await (await get('/speed')).text();
+  assert.match(page, /name="limit" value="0\.5"/);
+  assert.match(page, /about 14 hours <span class="muted">\(the account's limit\)<\/span>/);
+  assert.equal((await post('/speed/account', { account: '12', limit: '1' })).status, 400);
+  assert.equal((await post('/speed/account', { account: '197-000-0000', limit: 'x' })).status, 400);
+  // Empty takes the limit away; empty speed means no limit, and the run then finishes.
+  await post('/speed/account', { account: '197-000-0000', limit: '' });
+  assert.equal(await app.accountLimit('197-000-0000'), undefined);
+  const freed = await post('/speed/run', { run_id: '1', speed: '' });
+  assert.match(decodeURIComponent(freed.headers.get('location')!), /"Paced": no speed limit/);
+  await ticks(2);
+  assert.equal(ads.live().length, 8);
+  assert.match(await (await get('/speed')).text(), /No run has campaigns waiting to be uploaded/);
+  // The daily cap is set here now.
+  const cap = await post('/settings/cap', { cap: '9000', from: 'speed' });
+  assert.match(decodeURIComponent(cap.headers.get('location')!), /^\/speed\?msg=Daily cap: 9,000 operations\./);
+  assert.match(await (await get('/speed')).text(), /of 9,000<\/span>/);
+  assert.equal((await post('/speed/run', { run_id: '99', speed: '1' })).status, 404);
 });

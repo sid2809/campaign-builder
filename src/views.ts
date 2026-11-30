@@ -23,11 +23,20 @@ const CSS = `
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
 a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
-h1{font-size:30px;font-weight:700;letter-spacing:-.02em;margin:0;overflow-wrap:anywhere}h2{font-size:16px;font-weight:700;margin:0 0 12px}
+h1{font-size:28px;line-height:1.2;font-weight:700;letter-spacing:-.02em;margin:0;overflow-wrap:anywhere}h2{font-size:16px;font-weight:700;margin:0 0 12px}
 .sub{color:var(--muted);margin:4px 0 0}
 .muted{color:var(--muted)}.small{font-size:13px}.num{text-align:right;font-variant-numeric:tabular-nums}
-.top{max-width:1120px;margin:0 auto;padding:0 28px;min-height:60px;display:flex;flex-wrap:wrap;align-items:center;gap:8px 28px}
-.top nav{display:flex;gap:22px;flex:1}.top nav a{color:var(--muted);font-weight:500;white-space:nowrap}.top nav a.on{color:var(--text);font-weight:600}
+header{position:sticky;top:0;z-index:30;max-width:1120px;margin:0 auto;padding:14px 28px 8px;background:var(--bg)}
+.top{background:var(--tile);border:1px solid var(--line);border-radius:20px;padding:8px 10px 8px 18px;min-height:60px;display:flex;flex-wrap:wrap;align-items:center;gap:6px 22px;box-shadow:0 1px 2px rgba(21,21,28,.04)}
+.top nav{display:flex;flex-wrap:wrap;gap:4px;flex:1}
+.top nav a{color:var(--muted);font-weight:500;white-space:nowrap;padding:9px 16px;border-radius:999px}
+.top nav a:hover{text-decoration:none;color:var(--text);background:var(--track)}
+.top nav a.on{background:var(--accent);color:var(--accent-text);font-weight:600}
+.iconbtn{width:44px;height:44px;padding:0;border-radius:14px;background:var(--track);color:var(--text);border:0;display:inline-flex;align-items:center;justify-content:center;cursor:pointer}
+.iconbtn:hover{background:var(--soft);color:var(--soft-text)}
+.pop .seg{margin:4px 8px 8px}.pop .seg button{flex:1;min-height:36px;justify-content:center;font-weight:600;font-size:13px;padding:0 10px;display:inline-flex;width:auto}
+.pop .seg button[aria-pressed=true]{background:var(--tile);color:var(--text)}.pop .seg button:hover{background:var(--tile)}
+.pop .cap{padding:8px 12px 2px;font-size:12px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
 .brand{display:inline-flex;align-items:center;gap:10px;color:var(--text);font-weight:700;font-size:16px;letter-spacing:-.01em}.brand:hover{text-decoration:none}
 .brand .mark{width:28px;height:28px;border-radius:9px;background:var(--accent);color:#fff;display:inline-flex;align-items:center;justify-content:center}
 .brand .ai{background:var(--soft);color:var(--soft-text);border-radius:7px;padding:1px 7px;font-size:12px;letter-spacing:.04em}
@@ -35,9 +44,13 @@ h1{font-size:30px;font-weight:700;letter-spacing:-.02em;margin:0;overflow-wrap:a
 .seg{display:flex;gap:2px;background:var(--track);border-radius:10px;padding:2px}
 .seg button{background:transparent;color:var(--muted);border:0;border-radius:8px;padding:0 10px;min-height:28px;font-size:12px;font-weight:600}
 .seg button[aria-pressed=true]{background:var(--tile);color:var(--text)}
-.linkbtn{background:none;border:0;padding:0;min-height:0;color:var(--muted);font-weight:500;border-radius:0}.linkbtn:hover{text-decoration:underline}
-main{max-width:1120px;margin:0 auto;padding:12px 28px 40px;display:flex;flex-direction:column;gap:18px}
-.head{display:flex;flex-wrap:wrap;gap:12px;justify-content:space-between;align-items:flex-end}
+main{max-width:1120px;margin:0 auto;padding:14px 28px 40px;display:flex;flex-direction:column;gap:18px}
+.head{display:flex;flex-wrap:wrap;gap:14px 20px;justify-content:space-between;align-items:center;padding:6px 2px 2px}
+.headmain{display:flex;gap:16px;align-items:center;min-width:0;flex:1 1 320px}
+.pageicon{flex:none;width:56px;height:56px;border-radius:18px;background:var(--soft);color:var(--soft-text);display:inline-flex;align-items:center;justify-content:center;font-weight:700;font-size:22px}
+.pageicon.ok{background:var(--ok-bg);color:var(--ok)}.pageicon.warn{background:var(--warn-bg);color:var(--warn)}.pageicon.bad{background:var(--bad-bg);color:var(--bad)}
+.eyebrow{font-size:12px;font-weight:600;letter-spacing:.07em;text-transform:uppercase;color:var(--muted);margin-bottom:4px}.eyebrow a{color:var(--muted)}.eyebrow a:hover{color:var(--accent)}
+.head .meta{font-size:14px;margin-top:6px;gap:6px 18px}
 .row{display:flex;flex-wrap:wrap;gap:10px;align-items:center}.row.nowrap{flex-wrap:nowrap}.between{justify-content:space-between}.end{justify-content:flex-end}
 .bento{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:18px}
 .tile{grid-column:span 12;background:var(--tile);border:1px solid var(--line);border-radius:22px;padding:24px;min-width:0}
@@ -67,7 +80,7 @@ form.inline{display:inline}
 .dot.ok::before{background:var(--ok)}.dot.warn::before{background:var(--warn)}.dot.bad::before{background:var(--bad)}.dot.acc::before{background:var(--accent)}
 .tabs{display:flex;gap:6px;flex-wrap:wrap}.tabs a{padding:8px 14px;border-radius:999px;color:var(--muted);font-weight:500}.tabs a:hover{text-decoration:none;color:var(--text)}
 .tabs a.on{background:var(--soft);color:var(--soft-text);font-weight:600}
-.scroll{overflow-x:auto}.scroll table{min-width:640px}
+.scroll{overflow-x:auto}.scroll table{min-width:720px}.scroll td:first-child{min-width:190px}
 table{width:100%;border-collapse:collapse}
 th{text-align:left;color:var(--muted);font-size:12px;font-weight:500;padding:10px 14px;white-space:nowrap}th.num{text-align:right}
 td{padding:12px 14px;border-top:1px solid var(--line);vertical-align:middle}
@@ -122,7 +135,7 @@ details.fold{border-top:1px solid var(--line);padding:14px 0}details.fold:first-
 .pager{display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;color:var(--muted);font-size:13px;padding:12px 14px 0;border-top:1px solid var(--line)}
 @media (max-width:900px){
   .s2,.s3,.s4{grid-column:span 6}.s5,.s6,.s7,.s8,.s9{grid-column:span 12}
-  .top,main{padding-left:16px;padding-right:16px}h1{font-size:24px}
+  header,main{padding-left:16px;padding-right:16px}h1{font-size:23px}.top{padding:8px 8px 8px 14px;gap:6px 12px}.top>details.menu{order:2;margin-left:auto}.top nav{order:3;flex-basis:100%;flex-wrap:nowrap;overflow-x:auto;padding-bottom:2px}.pageicon{width:46px;height:46px;border-radius:14px;font-size:18px}.top nav a{padding:8px 12px}
 }
 @media (max-width:560px){.s4{grid-column:span 12}.s2,.s3{grid-column:span 6}.big{font-size:26px}.search.wide input{width:200px}.fields{grid-template-columns:minmax(0,1fr)}.tile{padding:18px;border-radius:18px}.search input{width:130px}}
 `;
@@ -150,6 +163,10 @@ const ICONS = {
   globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a14 14 0 0 1 0 18a14 14 0 0 1 0-18"/>',
   cal: '<rect x="4" y="5" width="16" height="15" rx="2"/><path d="M4 10h16"/><path d="M9 3v4"/><path d="M15 3v4"/>',
   id: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 10h4"/><path d="M7 14h8"/>',
+  sliders: '<path d="M4 7h10"/><path d="M18 7h2"/><circle cx="16" cy="7" r="2"/><path d="M4 17h2"/><path d="M10 17h10"/><circle cx="8" cy="17" r="2"/>',
+  gauge: '<path d="M4 16a8 8 0 1 1 16 0"/><path d="M12 16l4-5"/><path d="M4 20h16"/>',
+  runs: '<rect x="4" y="4" width="7" height="7" rx="2"/><rect x="13" y="4" width="7" height="7" rx="2"/><rect x="4" y="13" width="7" height="7" rx="2"/><rect x="13" y="13" width="7" height="7" rx="2"/>',
+  out: '<path d="M10 5H6a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h4"/><path d="M15 8l4 4-4 4"/><path d="M19 12H10"/>',
 };
 export const icon = (name: keyof typeof ICONS, size = 16) => svg(ICONS[name], size);
 
@@ -186,9 +203,10 @@ export function page(title: string, active: string, body: string, signedIn = tru
 <style>${CSS}</style></head><body>
 ${
   signedIn
-    ? `<header><div class="top"><a class="brand" href="/" aria-label="${APP_NAME}, home" style="padding:0">${brand()}</a><nav>${link('/', 'Runs', 'runs')}${link('/domains', 'Domains', 'domains')}${link('/runs/new', 'New run', 'new')}</nav>
-<div class="seg" role="group" aria-label="Theme"><button type="button" data-set-theme="light">Light</button><button type="button" data-set-theme="dark">Dark</button><button type="button" data-set-theme="system">System</button></div>
-<form class="inline" method="post" action="/logout"><button class="linkbtn">Sign out</button></form></div></header>
+    ? `<header><div class="top"><a class="brand" href="/" aria-label="${APP_NAME}, home" style="padding:0">${brand()}</a><nav>${link('/', 'Runs', 'runs')}${link('/domains', 'Domains', 'domains')}${link('/speed', 'Speed', 'speed')}${link('/runs/new', 'New run', 'new')}</nav>
+<details class="menu"><summary class="iconbtn" aria-label="Appearance and sign out">${icon('sliders', 18)}</summary><div class="pop" style="width:270px">
+<div class="cap">Appearance</div><div class="seg" role="group" aria-label="Theme"><button type="button" data-set-theme="light">Light</button><button type="button" data-set-theme="dark">Dark</button><button type="button" data-set-theme="system">System</button></div>
+<hr><form method="post" action="/logout"><button>${icon('out', 18)}<span><b>Sign out</b></span></button></form></div></details></div></header>
 <main>${body}</main>`
     : body
 }
@@ -202,7 +220,20 @@ export const big = (value: number | string, label: string, tone = '') =>
 export const pill = (text: string, tone: '' | 'n' | 'ok' | 'warn' | 'bad' = '') => `<span class="pill ${tone}">${esc(text)}</span>`;
 export const dot = (text: string, tone: '' | 'ok' | 'warn' | 'bad' | 'acc' = '') => `<span class="dot ${tone}">${esc(text)}</span>`;
 export const kv = (label: string, value: string) => `<div class="kv"><span>${label}</span><span>${esc(value)}</span></div>`;
-export const head = (title: string, sub: string, right = '') => `<div class="head"><div><h1>${esc(title)}</h1><p class="sub">${sub}</p></div><div class="row">${right}</div></div>`;
+// The top of a page: an icon tile, a small line above the title (where you are), the title, and a line under it.
+// `sub` and `eyebrow` are HTML; `mark` is an icon name, or text (a letter) with an optional tone.
+export function head(title: string, sub: string, right = '', extra: { eyebrow?: string; icon?: keyof typeof ICONS; letter?: string; tone?: string } = {}): string {
+  const mark = extra.letter ? `<span class="pageicon ${extra.tone ?? ''}" aria-hidden="true">${esc(extra.letter)}</span>` : extra.icon ? `<span class="pageicon" aria-hidden="true">${icon(extra.icon, 24)}</span>` : '';
+  return `<div class="head"><div class="headmain">${mark}<div style="min-width:0">${extra.eyebrow ? `<div class="eyebrow">${extra.eyebrow}</div>` : ''}<h1>${esc(title)}</h1>${sub ? `<div class="sub">${sub}</div>` : ''}</div></div><div class="row">${right}</div></div>`;
+}
+// A domain as people read it: no "https://", no "www.", no trailing slash.
+export const showDomain = (name: string) => name.replace(/^https?:\/\//i, '').replace(/^www\./i, '').replace(/\/+$/, '');
+// A Google Ads account ID as Google shows it: 197-844-9758.
+export const showAccount = (account: string) => {
+  const digits = account.replace(/\D/g, '');
+  return digits.length === 10 ? `${digits.slice(0, 3)}-${digits.slice(3, 6)}-${digits.slice(6)}` : account;
+};
+export const metaLine = (items: [keyof typeof ICONS, string][]) => `<div class="meta">${items.filter(([, text]) => text).map(([name, text]) => `<span>${icon(name, 14)}${text}</span>`).join('')}</div>`;
 export function ring(percent: number, size = 132): string {
   const p = Math.max(0, Math.min(100, Math.round(percent)));
   return `<svg class="ring" role="img" aria-label="${p} percent" width="${size}" height="${size}" viewBox="0 0 120 120"><circle cx="60" cy="60" r="50" fill="none" stroke="var(--track)" stroke-width="12"/><circle cx="60" cy="60" r="50" fill="none" stroke="var(--accent)" stroke-width="12" stroke-linecap="round" stroke-dasharray="${Math.round(3.14 * p)} 314" transform="rotate(-90 60 60)"/><text x="60" y="67" text-anchor="middle" font-size="24" font-weight="700" fill="currentColor">${p}%</text></svg>`;
