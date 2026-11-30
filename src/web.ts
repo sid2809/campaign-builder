@@ -31,15 +31,36 @@ class HttpError extends Error {
 }
 
 // The run page fetches itself and swaps in the new content, so progress shows without a reload.
-// It stops if the session has ended (the fetch lands on the login page) and skips hidden tabs.
+// It does this only while the worker has something in progress, and never for longer than
+// RUN_PAGE_REFRESH_MAX_MINUTES after the page was loaded. A page that shows nothing in progress keeps
+// checking for RUN_PAGE_REFRESH_GRACE_MINUTES (a button was perhaps just clicked and the worker picks it
+// up within a minute), then stops. Hidden tabs are skipped; it also stops when the session has ended.
 export const RUN_PAGE_REFRESH_SECONDS = 15;
+export const RUN_PAGE_REFRESH_MAX_MINUTES = 30;
+export const RUN_PAGE_REFRESH_GRACE_MINUTES = 2;
+
+// Is the worker doing something by itself that is worth watching? Not while the run waits for the user,
+// has stopped, is uploaded, or waits for Google's daily limit (hours). Anything else counts as working,
+// including "Error (will retry next minute)"; the time limit ends that.
+export function runIsWorking(status: string, waiting: string | null): boolean {
+  if (waiting) return false;
+  return !/^(Stopped|Uploaded|Pilot uploaded|Nothing was uploaded|Waiting: )/.test(status);
+}
+
 export const RUN_PAGE_REFRESH_SCRIPT = `<script>
 (function () {
+  var loaded = Date.now(), lastWorking = Date.now();
+  function marker() { return document.getElementById('auto-update'); }
+  function stop(text) { clearInterval(timer); var m = marker(); if (m && text) m.textContent = text; }
   var timer = setInterval(function () {
     if (document.hidden) return;
+    var m = marker();
+    if (m && m.dataset.working === '1') lastWorking = Date.now();
+    if (Date.now() - loaded > ${RUN_PAGE_REFRESH_MAX_MINUTES} * 60000) return stop('Auto-update stopped after ${RUN_PAGE_REFRESH_MAX_MINUTES} minutes. Reload the page to continue.');
+    if (Date.now() - lastWorking > ${RUN_PAGE_REFRESH_GRACE_MINUTES} * 60000) return stop('Auto-update is off: nothing is in progress. Reload the page to check again.');
     fetch(location.href, { credentials: 'same-origin', cache: 'no-store' }).then(function (r) {
-      if (r.redirected || !r.ok) { if (r.redirected) clearInterval(timer); return null; }
-      return r.text();
+      if (r.redirected) { stop(''); return null; }
+      return r.ok ? r.text() : null;
     }).then(function (html) {
       if (!html) return;
       var next = new DOMParser().parseFromString(html, 'text/html').querySelector('main');
@@ -409,7 +430,7 @@ ${message ? `<div class="note ok">${esc(message)}</div>` : ''}
 <div class="actions">${buttons.join('')}</div>
 ${state.preflight_notes ? `<p class="hint" style="margin-top:12px"><b>Preflight ${esc(state.preflight ?? '')}:</b> ${esc(state.preflight_notes)}</p>` : ''}
 <p class="hint">Daily sync of Google's review results: <b>${dailyOn ? 'on' : 'off'}</b>${dailyOn ? ` (once a day, for ${DAILY_SYNC_DAYS} days after the last upload)` : ''}. "Refresh now" works either way.${state.last_sync ? ` Last fetched ${fmtDate(state.last_sync)}.` : ''}</p>
-<p class="hint">This page updates by itself every ${RUN_PAGE_REFRESH_SECONDS} seconds while it is open. The worker acts about once a minute.</p></div>
+<p class="hint" id="auto-update" data-working="${runIsWorking(run.status, run.waiting) ? '1' : '0'}">This page updates by itself every ${RUN_PAGE_REFRESH_SECONDS} seconds while work is in progress, for at most ${RUN_PAGE_REFRESH_MAX_MINUTES} minutes per page load. The worker acts about once a minute.</p></div>
 ${RUN_PAGE_REFRESH_SCRIPT}
 <div class="grid" style="margin-bottom:18px">
 ${stat(counts.articles, 'articles')}${stat(counts.skipped, "rows that can't become an ad")}${stat(counts.copy_done, 'with ad copy')}${stat(counts.campaigns, 'campaigns planned')}

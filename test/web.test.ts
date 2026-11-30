@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import type { AddressInfo } from 'node:net';
 import type { Server } from 'node:http';
 import { FakeAds, FakeBatches, freshDb } from './fakes.ts';
-import { createWeb } from '../src/web.ts';
+import { createWeb, runIsWorking } from '../src/web.ts';
 import { tickAll, type Deps } from '../src/engine.ts';
 import { parseCsv, readInput, toCsv } from '../src/csv.ts';
 import { parseSettings, settingsToForm, DEFAULT_SETTINGS } from '../src/settings.ts';
@@ -112,8 +112,10 @@ test('full flow through the dashboard: domain, run with review and pilot, confir
   const waitingPage = await (await get(runPath)).text();
   assert.match(waitingPage, /Confirm the themes/);
   // The run page updates by itself; the review page (which has a text box to edit) does not.
-  assert.match(waitingPage, /updates by itself every 15 seconds/);
+  assert.match(waitingPage, /updates by itself every 15 seconds while work is in progress, for at most 30 minutes/);
   assert.equal(waitingPage.split('setInterval(').length - 1, 1);
+  // Waiting for the user is not "work in progress": the page says so, and the script stops after its grace time.
+  assert.match(waitingPage, /id="auto-update" data-working="0"/);
   assert.doesNotMatch(await (await get(`${runPath}/review`)).text(), /setInterval\(/);
   const themesPage = await (await get(`${runPath}/review`)).text();
   assert.match(themesPage, /Chicken\nCakes<\/textarea>/);
@@ -316,4 +318,15 @@ test('daily sync can be turned off per run; "Refresh now" still works', async ()
   await post(`${runPath}/action`, { action: 'toggle_daily_sync' });
   await ticks(1);
   assert.notEqual(await db.get('last_sync'), dayAgo, 'daily sync runs again once it is on');
+});
+
+test('the run page updates by itself only while the worker has something in progress', () => {
+  for (const status of ['Imported', 'Grouping: asking for the theme list', 'Grouping: tagging 10 articles', 'Writing ad copy: 4 articles to go', 'Uploading pilot: 3 campaigns to go', 'Uploading: 200 campaigns to go (waiting for ad copy)', 'Adding late ads to 2 campaigns', 'Error (will retry next minute): boom']) {
+    assert.equal(runIsWorking(status, null), true, status);
+  }
+  for (const status of ['Stopped: preflight failed: x', 'Uploaded (paused): 1 campaigns. 1 not enabled yet', 'Uploaded and enabled: 1 campaigns', 'Pilot uploaded (paused): 5 campaigns. Next: Enable pilot, Upload rest', 'Nothing was uploaded', "Waiting: Google's daily API limit is used up. Resuming at 2026-12-01"]) {
+    assert.equal(runIsWorking(status, null), false, status);
+  }
+  assert.equal(runIsWorking('Waiting for you: confirm the 2 themes', 'themes'), false);
+  assert.equal(runIsWorking('Waiting for you: review and approve', 'approve'), false);
 });
