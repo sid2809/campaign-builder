@@ -10,64 +10,205 @@ export const esc = (value: unknown): string =>
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
 
+export const APP_NAME = 'Ads Buddy AI';
+
+// Colours as CSS variables: light by default, dark when the computer is dark or the switch says so.
+const LIGHT = '--bg:#F5F5F9;--tile:#FFFFFF;--line:#E7E7EE;--text:#15151C;--muted:#5E6072;--accent:#5746D9;--accent-text:#FFFFFF;--accent-tint:#DAD5FB;--soft:#EEEBFD;--soft-text:#4333B8;--ok:#0B6E43;--ok-bg:#E3F4EB;--warn:#7A4F00;--warn-bg:#FBF0D5;--bad:#A8200F;--bad-bg:#FBE7E4;--track:#EFEFF6;--field:#F7F7FB;--shadow:0 18px 50px rgba(21,21,28,.16)';
+const DARK = '--bg:#0C0C12;--tile:#16161F;--line:#2A2A39;--text:#EFEFF6;--muted:#A6A8BC;--accent:#7C6CF0;--accent-text:#FFFFFF;--accent-tint:#E4E0FF;--soft:#27234F;--soft-text:#CFC9FF;--ok:#5AD19A;--ok-bg:#12301F;--warn:#EBC15A;--warn-bg:#33290C;--bad:#FF8A7D;--bad-bg:#3A1714;--track:#24242F;--field:#101018;--shadow:0 18px 50px rgba(0,0,0,.5)';
+
 const CSS = `
-:root{--bg:#f6f7f9;--card:#fff;--line:#e3e6eb;--text:#1a1f2b;--muted:#667085;--accent:#3056d3;--accent-text:#fff;--ok:#157a4a;--warn:#9a6700;--bad:#b42318;--chip:#eef1f6}
-@media (prefers-color-scheme:dark){:root{--bg:#0f1218;--card:#171b23;--line:#2a303b;--text:#e6e9ef;--muted:#98a2b3;--accent:#6f8cf5;--accent-text:#0f1218;--ok:#4cc38a;--warn:#e2b340;--bad:#f97066;--chip:#222834}}
+:root{${LIGHT};color-scheme:light}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]){${DARK};color-scheme:dark}}
+:root[data-theme=dark]{${DARK};color-scheme:dark}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
 a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
-header{background:var(--card);border-bottom:1px solid var(--line);padding:0 24px;display:flex;align-items:center;gap:24px;height:52px}
-header .brand{font-weight:650;font-size:15px;color:var(--text)}
-header nav{display:flex;gap:18px;flex:1}
-header nav a{color:var(--muted)}header nav a.on{color:var(--text);font-weight:600}
-main{max-width:1180px;margin:0 auto;padding:24px}
-h1{font-size:20px;margin:0 0 4px}h2{font-size:15px;margin:0 0 12px}
-.sub{color:var(--muted);margin:0 0 20px}
-.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:18px;margin-bottom:18px}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
-.stat{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
-.stat b{display:block;font-size:20px;font-weight:650}.stat span{color:var(--muted);font-size:12px}
-table{width:100%;border-collapse:collapse;font-size:13px}
-th{text-align:left;color:var(--muted);font-weight:500;padding:7px 10px;border-bottom:1px solid var(--line);white-space:nowrap}
-td{padding:7px 10px;border-bottom:1px solid var(--line);vertical-align:top}
-tr:last-child td{border-bottom:0}
-.num{text-align:right;font-variant-numeric:tabular-nums}
-.chip{display:inline-block;background:var(--chip);border-radius:999px;padding:1px 9px;font-size:12px;white-space:nowrap}
-.chip.ok{color:var(--ok)}.chip.warn{color:var(--warn)}.chip.bad{color:var(--bad)}
-.note{border-left:3px solid var(--line);padding:8px 12px;margin:0 0 14px;background:var(--chip);border-radius:0 6px 6px 0}
-.note.warn{border-color:var(--warn)}.note.bad{border-color:var(--bad)}.note.ok{border-color:var(--ok)}
-label{display:block;font-weight:550;margin-bottom:4px}
-.hint{color:var(--muted);font-size:12px;font-weight:400;margin:3px 0 0}
-input[type=text],input[type=password],input[type=number],select,textarea{width:100%;padding:7px 9px;border:1px solid var(--line);border-radius:7px;background:var(--bg);color:var(--text);font:inherit}
-textarea{min-height:90px;resize:vertical}
-.fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:16px}
-.wide{grid-column:1/-1}
-button,.btn{display:inline-block;background:var(--accent);color:var(--accent-text);border:0;border-radius:7px;padding:8px 14px;font:inherit;font-weight:600;cursor:pointer}
-button.quiet,.btn.quiet{background:transparent;color:var(--text);border:1px solid var(--line)}
+h1{font-size:30px;font-weight:700;letter-spacing:-.02em;margin:0;overflow-wrap:anywhere}h2{font-size:16px;font-weight:700;margin:0 0 12px}
+.sub{color:var(--muted);margin:4px 0 0}
+.muted{color:var(--muted)}.small{font-size:13px}.num{text-align:right;font-variant-numeric:tabular-nums}
+.top{max-width:1120px;margin:0 auto;padding:0 28px;min-height:60px;display:flex;flex-wrap:wrap;align-items:center;gap:8px 28px}
+.top nav{display:flex;gap:22px;flex:1}.top nav a{color:var(--muted);font-weight:500;white-space:nowrap}.top nav a.on{color:var(--text);font-weight:600}
+.brand{display:inline-flex;align-items:center;gap:10px;color:var(--text);font-weight:700;font-size:16px;letter-spacing:-.01em}.brand:hover{text-decoration:none}
+.brand .mark{width:28px;height:28px;border-radius:9px;background:var(--accent);color:#fff;display:inline-flex;align-items:center;justify-content:center}
+.brand .ai{background:var(--soft);color:var(--soft-text);border-radius:7px;padding:1px 7px;font-size:12px;letter-spacing:.04em}
+.accent .brand{color:#fff}.accent .brand .mark{background:#fff;color:#3B2DB0}.accent .brand .ai{background:rgba(255,255,255,.22);color:#fff}
+.seg{display:flex;gap:2px;background:var(--track);border-radius:10px;padding:2px}
+.seg button{background:transparent;color:var(--muted);border:0;border-radius:8px;padding:0 10px;min-height:28px;font-size:12px;font-weight:600}
+.seg button[aria-pressed=true]{background:var(--tile);color:var(--text)}
+.linkbtn{background:none;border:0;padding:0;min-height:0;color:var(--muted);font-weight:500;border-radius:0}.linkbtn:hover{text-decoration:underline}
+main{max-width:1120px;margin:0 auto;padding:12px 28px 40px;display:flex;flex-direction:column;gap:18px}
+.head{display:flex;flex-wrap:wrap;gap:12px;justify-content:space-between;align-items:flex-end}
+.row{display:flex;flex-wrap:wrap;gap:10px;align-items:center}.row.nowrap{flex-wrap:nowrap}.between{justify-content:space-between}.end{justify-content:flex-end}
+.bento{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:18px}
+.tile{grid-column:span 12;background:var(--tile);border:1px solid var(--line);border-radius:22px;padding:24px;min-width:0}
+.tile.tight{padding:18px}.tile.dashed{background:transparent;border:2px dashed var(--line);display:flex;align-items:center;justify-content:center;min-height:150px}
+.tile.accent{background:var(--accent);color:#fff;border-color:var(--accent)}.tile.accent .lbl{color:var(--accent-tint)}.tile.accent a:not(.btn){color:#fff;text-decoration:underline}
+.s2{grid-column:span 2}.s3{grid-column:span 3}.s4{grid-column:span 4}.s5{grid-column:span 5}.s6{grid-column:span 6}.s7{grid-column:span 7}.s8{grid-column:span 8}.s9{grid-column:span 9}
+.stack{display:flex;flex-direction:column;gap:14px;height:100%;justify-content:space-between}
+.col{display:flex;flex-direction:column;gap:18px;min-width:0}
+.lbl{color:var(--muted);font-size:13px}
+.big{font-size:32px;font-weight:700;letter-spacing:-.02em;font-variant-numeric:tabular-nums;margin-top:6px;overflow-wrap:anywhere}
+.big.ok{color:var(--ok)}.big.warn{color:var(--warn)}.big.bad{color:var(--bad)}
+.title2{font-size:22px;font-weight:700;margin-top:2px;overflow-wrap:anywhere}
+button,.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;background:var(--accent);color:var(--accent-text);border:1px solid var(--accent);border-radius:12px;padding:0 18px;min-height:44px;font:inherit;font-weight:600;cursor:pointer;white-space:nowrap}
+.btn:hover{text-decoration:none}
+button.quiet,.btn.quiet{background:var(--tile);color:var(--text);border-color:var(--line)}
+button.white,.btn.white{background:#fff;color:#3B2DB0;border-color:#fff}
+button.danger,.btn.danger{background:var(--bad);color:var(--tile);border-color:var(--bad)}
+button.mini,.btn.mini{background:transparent;color:var(--text);border-color:var(--line);border-radius:10px;padding:0 12px;min-height:32px;font-size:13px}
 button:disabled{opacity:.5;cursor:not-allowed}
-.actions{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
 form.inline{display:inline}
-details{border-top:1px solid var(--line);padding:8px 0}details:first-of-type{border-top:0}
-summary{cursor:pointer;font-weight:600}
-.adgroup{margin:8px 0 8px 16px}.ad{margin:6px 0 10px 16px;color:var(--muted);font-size:12.5px}.ad b{color:var(--text);font-weight:550}
-.picker .chips{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px}.picker .chips:empty{display:none}.chip .x{background:none;border:0;color:var(--muted);padding:0 0 0 2px;font-size:14px;line-height:1;cursor:pointer}
-.radio{display:flex;gap:16px}.radio label{font-weight:400;display:flex;gap:6px;align-items:center;margin:0}
-.login{max-width:340px;margin:12vh auto}
-.muted{color:var(--muted)}
+.pill{display:inline-block;background:var(--soft);color:var(--soft-text);border-radius:999px;padding:3px 11px;font-size:12px;font-weight:600;white-space:nowrap}
+.pill.n{background:var(--track);color:var(--text)}.pill.ok{background:var(--ok-bg);color:var(--ok)}.pill.warn{background:var(--warn-bg);color:var(--warn)}.pill.bad{background:var(--bad-bg);color:var(--bad)}
+.pill.wrap{white-space:normal;border-radius:12px}
+.chip{display:inline-block;background:var(--soft);color:var(--soft-text);border-radius:999px;padding:3px 11px;font-size:12px;font-weight:600}.chip.warn{background:var(--warn-bg);color:var(--warn)}
+.chip .x{background:none;border:0;color:inherit;padding:0 0 0 2px;min-height:0;font-size:14px;line-height:1}
+.dot{display:inline-flex;align-items:center;gap:7px}.dot::before{content:"";flex:none;width:7px;height:7px;border-radius:50%;background:var(--muted)}
+.dot.ok::before{background:var(--ok)}.dot.warn::before{background:var(--warn)}.dot.bad::before{background:var(--bad)}.dot.acc::before{background:var(--accent)}
+.tabs{display:flex;gap:6px;flex-wrap:wrap}.tabs a{padding:8px 14px;border-radius:999px;color:var(--muted);font-weight:500}.tabs a:hover{text-decoration:none;color:var(--text)}
+.tabs a.on{background:var(--soft);color:var(--soft-text);font-weight:600}
+.scroll{overflow-x:auto}.scroll table{min-width:640px}
+table{width:100%;border-collapse:collapse}
+th{text-align:left;color:var(--muted);font-size:12px;font-weight:500;padding:10px 14px;white-space:nowrap}th.num{text-align:right}
+td{padding:12px 14px;border-top:1px solid var(--line);vertical-align:middle}
+.kv{display:flex;justify-content:space-between;gap:16px;padding:10px 0;border-top:1px solid var(--line)}.kv span:first-child{color:var(--muted)}.kv span:last-child{font-weight:500;text-align:right;overflow-wrap:anywhere}
+.note{border-radius:14px;padding:12px 16px;background:var(--track);border:1px solid var(--line)}
+.note.ok{background:var(--ok-bg);color:var(--ok);border-color:transparent}.note.warn{background:var(--warn-bg);color:var(--warn);border-color:transparent}.note.bad{background:var(--bad-bg);color:var(--bad);border-color:transparent}
+.note ul{margin:6px 0 0;padding-left:20px}
+label{display:block;font-weight:600;margin-bottom:6px}
+.hint{color:var(--muted);font-size:12px;font-weight:400;margin:6px 0 0}
+input[type=text],input[type=password],input[type=search],select,textarea{width:100%;min-height:44px;padding:0 12px;border:1px solid var(--line);border-radius:12px;background:var(--field);color:var(--text);font:inherit}
+textarea{min-height:96px;padding:10px 12px;resize:vertical}
+input[type=file]{width:100%;font:inherit;color:var(--muted)}
+.fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}.wide{grid-column:1/-1}
+.radio{display:flex;gap:10px;flex-wrap:wrap}.radio label{font-weight:400;display:flex;gap:8px;align-items:center;margin:0;border:1px solid var(--line);border-radius:12px;padding:0 14px;min-height:44px}
+.radio label:has(input:checked){border-color:var(--accent);background:var(--soft)}
+input[type=radio]{accent-color:var(--accent)}
+.picker .chips{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px}.picker .chips:empty{display:none}
+.search{display:flex;align-items:center;gap:8px;border:1px solid var(--line);border-radius:12px;padding:0 12px;min-height:40px;color:var(--muted);background:var(--field)}
+.search input{border:0;background:transparent;min-height:0;padding:0;width:190px;outline:0}.search.wide input{width:290px}
+.ring{flex:none}
+.bar{height:10px;background:var(--track);border-radius:999px;overflow:hidden}.bar i{display:block;height:100%;background:var(--accent);border-radius:999px}
+.steps{display:flex;flex-wrap:wrap;gap:6px 14px;font-size:13px;color:var(--muted)}.steps span{display:inline-flex;align-items:center;gap:6px}
+.steps b{width:20px;height:20px;border-radius:50%;background:var(--track);color:var(--muted);display:inline-flex;align-items:center;justify-content:center;font-size:11px}
+.steps .done{color:var(--text)}.steps .done b{background:var(--accent);color:#fff}.steps .now{color:var(--text);font-weight:600}.steps .now b{background:var(--soft);color:var(--soft-text);outline:2px solid var(--accent)}
+.avatar{flex:none;width:44px;height:44px;border-radius:14px;background:var(--soft);color:var(--soft-text);display:inline-flex;align-items:center;justify-content:center;font-weight:700;font-size:16px}
+.avatar.ok{background:var(--ok-bg);color:var(--ok)}.avatar.warn{background:var(--warn-bg);color:var(--warn)}.avatar.bad{background:var(--bad-bg);color:var(--bad)}
+.runcell{display:flex;gap:14px;align-items:center;min-width:0}.runcell .name{font-weight:600;font-size:15px;color:var(--text)}
+.meta{display:flex;flex-wrap:wrap;gap:4px 14px;color:var(--muted);font-size:13px;margin-top:4px}.meta span{display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
+details.menu{position:relative}details.menu>summary{list-style:none}details.menu>summary::-webkit-details-marker{display:none}
+details.menu>.pop{position:absolute;right:0;top:calc(100% + 8px);z-index:20;width:330px;max-width:calc(100vw - 56px);background:var(--tile);border:1px solid var(--line);border-radius:20px;padding:8px;box-shadow:var(--shadow)}
+.pop button,.pop a.item{display:flex;gap:12px;align-items:center;justify-content:flex-start;width:100%;text-align:left;background:transparent;border:0;border-radius:12px;padding:10px 12px;min-height:52px;color:var(--text);white-space:normal;font-weight:400}
+.pop button:hover,.pop a.item:hover{background:var(--track);text-decoration:none}
+.pop b{display:block;font-weight:600}.pop small{display:block;color:var(--muted);font-size:12px}
+.pop .red{color:var(--bad)}.pop hr{border:0;border-top:1px solid var(--line);margin:6px 4px}
+.pop .off{padding:10px 12px;color:var(--muted);font-size:12px}
+details.fold{border-top:1px solid var(--line);padding:14px 0}details.fold:first-of-type{border-top:0;padding-top:0}details.fold>summary{cursor:pointer;font-weight:700;font-size:16px}
+.adgroup{margin:16px 0 0}.kws{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.adgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px;margin-top:14px}
+.adcard{border:1px solid var(--line);border-radius:16px;padding:16px;background:var(--field);min-width:0;overflow-wrap:anywhere}
+.adcard .heads{display:flex;flex-wrap:wrap;gap:6px;margin-top:12px}.adcard .heads span{background:var(--tile);border:1px solid var(--line);border-radius:8px;padding:3px 8px;font-size:12px}
+.adcard details summary{cursor:pointer;color:var(--accent);font-size:12px;font-weight:600;margin-top:10px}
+.themegrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px}
+.themebox{display:flex;align-items:center;gap:6px;border:1px solid var(--line);border-radius:12px;padding:0 6px 0 4px;background:var(--field)}
+.themebox input{border:0;background:transparent;min-height:42px;font-weight:500}.themebox button{background:transparent;border:0;color:var(--muted);padding:0;min-width:32px;min-height:32px;font-size:18px}
+.dialog{max-width:580px;width:100%;margin:6vh auto 0;display:flex;flex-direction:column;gap:16px;box-shadow:var(--shadow)}
+.choice{display:flex;gap:12px;align-items:flex-start;border:1px solid var(--line);border-radius:16px;padding:14px;font-weight:400;margin:0}
+.choice:has(input:checked){border-color:var(--accent);background:var(--soft)}.choice b{display:block}.choice small{display:block;color:var(--muted);font-size:13px;margin-top:2px}
+.iconbox{flex:none;width:40px;height:40px;border-radius:12px;background:var(--bad-bg);color:var(--bad);display:inline-flex;align-items:center;justify-content:center}
+.iconbox.soft{background:var(--soft);color:var(--soft-text);width:44px;height:44px}
+.login{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:28px}
+.login .bento{max-width:760px;width:100%}
+.pager{display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;color:var(--muted);font-size:13px;padding:12px 14px 0;border-top:1px solid var(--line)}
+@media (max-width:900px){
+  .s2,.s3,.s4{grid-column:span 6}.s5,.s6,.s7,.s8,.s9{grid-column:span 12}
+  .top,main{padding-left:16px;padding-right:16px}h1{font-size:24px}
+}
+@media (max-width:560px){.s4{grid-column:span 12}.s2,.s3{grid-column:span 6}.big{font-size:26px}.search.wide input{width:200px}.fields{grid-template-columns:minmax(0,1fr)}.tile{padding:18px;border-radius:18px}.search input{width:130px}}
 `;
+
+// ---------- icons (inline, stroke) ----------
+const svg = (paths: string, size = 16) =>
+  `<svg aria-hidden="true" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${paths}</svg>`;
+const ICONS = {
+  spark: '<path d="M5 19V11"/><path d="M12 19V5"/><path d="M19 19v-5"/>',
+  play: '<polygon points="6 4 20 12 6 20 6 4"/>',
+  pause: '<rect x="6" y="5" width="4" height="14"/><rect x="14" y="5" width="4" height="14"/>',
+  stop: '<rect x="5" y="5" width="14" height="14" rx="2"/>',
+  more: '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
+  check: '<path d="M5 12l5 5 9-10"/>',
+  plus: '<path d="M12 5v14"/><path d="M5 12h14"/>',
+  up: '<path d="M12 20V8"/><path d="M7 13l5-5 5 5"/><path d="M5 4h14"/>',
+  down: '<path d="M12 4v12"/><path d="M7 11l5 5 5-5"/><path d="M5 20h14"/>',
+  search: '<circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/>',
+  trash: '<path d="M4 7h16"/><path d="M9 7V4h6v3"/><path d="M6 7l1 13h10l1-13"/>',
+  retry: '<path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/>',
+  refresh: '<path d="M21 12a9 9 0 1 1-3-6.7"/><path d="M21 4v5h-5"/>',
+  copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a1 1 0 0 1 1-1h10"/>',
+  arrow: '<path d="M5 12h14"/><path d="M13 6l6 6-6 6"/>',
+  lock: '<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>',
+  globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a14 14 0 0 1 0 18a14 14 0 0 1 0-18"/>',
+  cal: '<rect x="4" y="5" width="16" height="15" rx="2"/><path d="M4 10h16"/><path d="M9 3v4"/><path d="M15 3v4"/>',
+  id: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 10h4"/><path d="M7 14h8"/>',
+};
+export const icon = (name: keyof typeof ICONS, size = 16) => svg(ICONS[name], size);
+
+export const brand = () => `<span class="brand"><span class="mark">${icon('spark')}</span><span>Ads Buddy</span><span class="ai">AI</span></span>`;
+
+// Sets the saved theme before the page paints. Storage can be unavailable; then the computer's setting is used.
+const THEME_HEAD = `<script>try{var t=localStorage.getItem('theme');if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t)}catch(e){}</script>`;
+const THEME_SCRIPT = `<script>
+(function () {
+  var buttons = document.querySelectorAll('[data-set-theme]');
+  function current() { try { var t = localStorage.getItem('theme'); return t === 'light' || t === 'dark' ? t : 'system'; } catch (e) { return document.documentElement.getAttribute('data-theme') || 'system'; } }
+  function draw(now) { buttons.forEach(function (b) { b.setAttribute('aria-pressed', b.getAttribute('data-set-theme') === now ? 'true' : 'false'); }); }
+  buttons.forEach(function (b) {
+    b.addEventListener('click', function () {
+      var t = b.getAttribute('data-set-theme');
+      if (t === 'system') document.documentElement.removeAttribute('data-theme'); else document.documentElement.setAttribute('data-theme', t);
+      try { if (t === 'system') localStorage.removeItem('theme'); else localStorage.setItem('theme', t); } catch (e) {}
+      draw(t);
+    });
+  });
+  draw(current());
+  // A "More" menu closes when you click outside it.
+  document.addEventListener('click', function (e) {
+    document.querySelectorAll('details.menu[open]').forEach(function (d) { if (!d.contains(e.target)) d.removeAttribute('open'); });
+  });
+})();
+</script>`;
 
 export function page(title: string, active: string, body: string, signedIn = true): string {
   const link = (href: string, label: string, key: string) => `<a href="${href}" class="${active === key ? 'on' : ''}">${label}</a>`;
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${esc(title)} · Campaign Builder</title><style>${CSS}</style></head><body>
+<title>${esc(title)} · ${APP_NAME}</title>${THEME_HEAD}
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" media="print" onload="this.media='all'">
+<style>${CSS}</style></head><body>
 ${
   signedIn
-    ? `<header><a class="brand" href="/">Campaign Builder</a><nav>${link('/', 'Runs', 'runs')}${link('/domains', 'Domains', 'domains')}${link('/runs/new', 'New run', 'new')}</nav>
-<form class="inline" method="post" action="/logout"><button class="quiet">Sign out</button></form></header>`
-    : ''
+    ? `<header><div class="top"><a class="brand" href="/" aria-label="${APP_NAME}, home" style="padding:0">${brand()}</a><nav>${link('/', 'Runs', 'runs')}${link('/domains', 'Domains', 'domains')}${link('/runs/new', 'New run', 'new')}</nav>
+<div class="seg" role="group" aria-label="Theme"><button type="button" data-set-theme="light">Light</button><button type="button" data-set-theme="dark">Dark</button><button type="button" data-set-theme="system">System</button></div>
+<form class="inline" method="post" action="/logout"><button class="linkbtn">Sign out</button></form></div></header>
+<main>${body}</main>`
+    : body
 }
-<main>${body}</main></body></html>`;
+${THEME_SCRIPT}</body></html>`;
 }
+
+// ---------- small building blocks ----------
+export const tile = (inner: string, cls = '') => `<section class="tile ${cls}">${inner}</section>`;
+export const big = (value: number | string, label: string, tone = '') =>
+  `<div class="lbl">${label}</div><div class="big ${tone}">${typeof value === 'number' ? value.toLocaleString('en-US') : esc(value)}</div>`;
+export const pill = (text: string, tone: '' | 'n' | 'ok' | 'warn' | 'bad' = '') => `<span class="pill ${tone}">${esc(text)}</span>`;
+export const dot = (text: string, tone: '' | 'ok' | 'warn' | 'bad' | 'acc' = '') => `<span class="dot ${tone}">${esc(text)}</span>`;
+export const kv = (label: string, value: string) => `<div class="kv"><span>${label}</span><span>${esc(value)}</span></div>`;
+export const head = (title: string, sub: string, right = '') => `<div class="head"><div><h1>${esc(title)}</h1><p class="sub">${sub}</p></div><div class="row">${right}</div></div>`;
+export function ring(percent: number, size = 132): string {
+  const p = Math.max(0, Math.min(100, Math.round(percent)));
+  return `<svg class="ring" role="img" aria-label="${p} percent" width="${size}" height="${size}" viewBox="0 0 120 120"><circle cx="60" cy="60" r="50" fill="none" stroke="var(--track)" stroke-width="12"/><circle cx="60" cy="60" r="50" fill="none" stroke="var(--accent)" stroke-width="12" stroke-linecap="round" stroke-dasharray="${Math.round(3.14 * p)} 314" transform="rotate(-90 60 60)"/><text x="60" y="67" text-anchor="middle" font-size="24" font-weight="700" fill="currentColor">${p}%</text></svg>`;
+}
+export const searchBox = (name: string, value: string, placeholder: string, wide = false) =>
+  `<label class="search${wide ? ' wide' : ''}">${icon('search', 15)}<input type="search" name="${name}" value="${esc(value)}" placeholder="${esc(placeholder)}" aria-label="${esc(placeholder)}"></label>`;
 
 export function problemsBox(problems: string[]): string {
   if (problems.length === 0) return '';
@@ -76,8 +217,8 @@ export function problemsBox(problems: string[]): string {
 
 // The settings fields shared by a domain's defaults and a new run.
 // A pick-by-name field over one of Google's lists. The form still posts the codes (in the hidden input).
-function picker(name: string, label: string, items: ListItem[], value: string, hint: string, whenEmpty = ''): string {
-  return `<div><label for="${name}-search">${label}</label><div class="picker" data-picker data-empty="${esc(whenEmpty)}">
+function picker(name: string, label: string, items: ListItem[], value: string, hint: string, whenEmpty = '', cls = ''): string {
+  return `<div class="${cls}"><label for="${name}-search">${label}</label><div class="picker" data-picker data-empty="${esc(whenEmpty)}">
 <div class="chips"></div>
 <input type="text" id="${name}-search" list="${name}-list" placeholder="Type a name…" autocomplete="off">
 <datalist id="${name}-list">${items.map((i) => `<option value="${esc(i.name)}" data-code="${esc(i.code)}"></option>`).join('')}</datalist>
@@ -114,54 +255,82 @@ document.querySelectorAll('[data-picker]').forEach(function (box) {
 });
 </script>`;
 
+// The settings form, in groups (one tile each). Shared by a domain's defaults and a new run.
 export function settingsFields(v: Record<string, string>, forRun: boolean, lists?: Lists): string {
-  const text = (name: string, label: string, hint: string, extra = '') =>
-    `<div><label for="${name}">${label}</label><input type="text" id="${name}" name="${name}" value="${esc(v[name] ?? '')}" ${extra}><p class="hint">${hint}</p></div>`;
-  const select = (name: string, label: string, options: [string, string][], hint: string) =>
-    `<div><label for="${name}">${label}</label><select id="${name}" name="${name}">${options
+  const text = (name: string, label: string, hint: string, cls = '') =>
+    `<div class="${cls}"><label for="${name}">${label}</label><input type="text" id="${name}" name="${name}" value="${esc(v[name] ?? '')}"><p class="hint">${hint}</p></div>`;
+  const select = (name: string, label: string, options: [string, string][], hint: string, cls = '') =>
+    `<div class="${cls}"><label for="${name}">${label}</label><select id="${name}" name="${name}">${options
       .map(([value, text]) => `<option value="${esc(value)}"${v[name] === value ? ' selected' : ''}>${esc(text)}</option>`)
       .join('')}</select><p class="hint">${hint}</p></div>`;
   const review = forRun
-    ? `<div style="grid-column:span 2"><label>Review before publishing?</label><div class="radio">
+    ? `<div class="wide"><label>Review before publishing?</label><div class="radio">
 <label><input type="radio" name="review" value="yes"${v.review === 'yes' ? ' checked' : ''} required> Yes: stop for theme confirmation and Approve</label>
 <label><input type="radio" name="review" value="no"${v.review === 'no' ? ' checked' : ''} required> No: go straight to upload</label></div>
 <p class="hint">Asked on every run. Campaigns are always created paused.</p></div>`
     : `<input type="hidden" name="review" value="yes">`;
-  return `<div class="fields">
-${text('account', 'Ad account', 'Google Ads account ID under the MCC, e.g. 197-844-9758. One account per run.')}
+  const group = (title: string, span: string, inner: string) => tile(`<h2>${title}</h2><div class="fields">${inner}</div>`, span);
+  return `${group(
+    'Account and naming',
+    's7',
+    `${text('account', 'Ad account', 'Google Ads account ID under the MCC, e.g. 197-844-9758. One account per run.')}
 ${text('labels', 'Labels', 'One or several, separated by commas. Missing labels are created in the account.')}
 ${text('namePattern', 'Campaign name pattern', '{theme} and {number} are filled in, e.g. "{theme} | {number}" gives "Chicken | 0001".')}
-${select('numbering', 'Campaign numbering', [['restart', 'Restart at 0001'], ['continue', "Continue after the domain's last number"]], 'Google does not allow two campaigns with the same name in one account.')}
-${text('maxCpc', 'Max CPC cap (₹)', 'Maximize Clicks, with the CPC capped at this.')}
-${text('budget', 'Daily budget per campaign (₹)', 'Each campaign gets its own budget.')}
+${select('numbering', 'Campaign numbering', [['restart', 'Restart at 0001'], ['continue', "Continue after the domain's last number"]], 'Google does not allow two campaigns with the same name in one account.')}`,
+  )}${group(
+    'Bidding and budget',
+    's5',
+    `${text('maxCpc', 'Max CPC cap (₹)', 'Maximize Clicks, with the CPC capped at this.', 'wide')}
+${text('budget', 'Daily budget per campaign (₹)', 'Each campaign gets its own budget.', 'wide')}`,
+  )}${group(
+    'Targeting',
+    's6',
+    `${
+      lists
+        ? picker('countries', 'Countries', lists.countries, v.countries ?? '', "From Google's list. One or several: people in these countries (presence). None selected = worldwide.", 'Worldwide (no country selected)', 'wide')
+        : text('countries', 'Countries', "2-letter codes, separated by commas (US, GB, CA). Google's list of names is not loaded yet. People in these countries (presence). Empty = worldwide.", 'wide')
+    }
 ${
-    lists
-      ? picker('countries', 'Countries', lists.countries, v.countries ?? '', "From Google's list. One or several: people in these countries (presence). None selected = worldwide.", 'Worldwide (no country selected)')
-      : text('countries', 'Countries', "2-letter codes, separated by commas (US, GB, CA). Google's list of names is not loaded yet. People in these countries (presence). Empty = worldwide.")
-  }
-${
-    lists
-      ? picker('languages', 'Languages', lists.languages, v.languages ?? '', "From Google's list. One or several.")
-      : text('languages', 'Languages', "Language codes, separated by commas (en, es). Google's list of names is not loaded yet.")
-  }
-${select('matchType', 'Keyword match type', MATCH_TYPES.map((m) => [m, m[0] + m.slice(1).toLowerCase()] as [string, string]), 'Applies to every keyword of the run.')}
-${text('adsPerAdGroup', 'Ads per ad group', '1 to 3. Google allows at most 3 enabled responsive search ads in an ad group.')}
+      lists
+        ? picker('languages', 'Languages', lists.languages, v.languages ?? '', "From Google's list. One or several.")
+        : text('languages', 'Languages', "Language codes, separated by commas (en, es). Google's list of names is not loaded yet.")
+    }
+${select('matchType', 'Keyword match type', MATCH_TYPES.map((m) => [m, m[0] + m.slice(1).toLowerCase()] as [string, string]), 'Applies to every keyword of the run.')}`,
+  )}${group(
+    'Structure',
+    's6',
+    `${text('adsPerAdGroup', 'Ads per ad group', '1 to 3. Google allows at most 3 enabled responsive search ads in an ad group.')}
 ${text('adGroupsPerCampaign', 'Ad groups per campaign', 'A campaign never mixes themes.')}
-${text('pilot', 'Pilot campaigns', 'How many campaigns go first as a pilot. 0 = no pilot.')}
-${select('model', 'Model', MODELS.map((m) => [m, m] as [string, string]), 'Used for themes, tagging and ad copy.')}
+${text('pilot', 'Pilot campaigns', 'How many campaigns go first as a pilot. 0 = no pilot.', 'wide')}`,
+  )}${group(
+    'Ad copy',
+    '',
+    `${select('model', 'Model', MODELS.map((m) => [m, m] as [string, string]), 'Used for themes, tagging and ad copy.')}
 ${review}
 <div class="wide"><label for="copyRules">Copy instructions</label><textarea id="copyRules" name="copyRules" placeholder="Leave empty to use the default rules (no clickbait wording; &quot;Best&quot; and &quot;2026&quot; where natural).">${esc(v.copyRules ?? '')}</textarea>
-<p class="hint">One instruction per line. Always 15 headlines (30 characters) and 4 descriptions (90 characters). Tracking suffix: the same as Faith and Kitchen. Networks: Google Search only.</p></div>
-</div>${lists ? PICKER_SCRIPT : ''}`;
+<p class="hint">One instruction per line. Always 15 headlines (30 characters) and 4 descriptions (90 characters). Tracking suffix: the same as Faith and Kitchen. Networks: Google Search only.</p></div>`,
+  )}${lists ? PICKER_SCRIPT : ''}`;
 }
 
 export function chip(text: string, kind: '' | 'ok' | 'warn' | 'bad' = ''): string {
-  return `<span class="chip ${kind}">${esc(text)}</span>`;
+  return `<span class="pill ${kind || 'n'}">${esc(text)}</span>`;
+}
+
+// The tone of a run's status: waiting for the user is amber, stopped or an error red, working violet, done green.
+export function statusTone(status: string, waiting: string | null): 'warn' | 'bad' | 'ok' | 'acc' | '' {
+  if (waiting) return 'warn';
+  if (/^(Stopped|Error|Nothing was uploaded)/.test(status)) return 'bad';
+  if (/^Uploaded and enabled/.test(status)) return 'ok';
+  if (/^(Uploaded|Pilot uploaded|Waiting: )/.test(status)) return '';
+  return 'acc';
 }
 
 export function statusChip(status: string, waiting: string | null): string {
-  const kind = waiting ? 'warn' : /^(Stopped|Error)/.test(status) ? 'bad' : /^Uploaded and enabled/.test(status) ? 'ok' : '';
-  return chip(status.length > 90 ? `${status.slice(0, 90)}…` : status, kind);
+  const tone = statusTone(status, waiting);
+  return `<span class="pill wrap ${tone === 'acc' ? '' : tone || 'n'}">${esc(status.length > 90 ? `${status.slice(0, 90)}…` : status)}</span>`;
 }
 
 export const fmtDate = (d: Date | string | null | undefined) => (d ? new Date(d).toISOString().replace('T', ' ').slice(0, 16) + ' UTC' : '');
+// "1 campaign", "2 campaigns".
+export const plural = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString('en-US')} ${n === 1 ? one : many}`;
+export const fmtDay = (d: Date | string | null | undefined) => (d ? new Date(d).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' }) : '');

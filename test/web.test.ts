@@ -132,10 +132,16 @@ test('full flow through the dashboard: domain, run with review and pilot, confir
   // Waits for Approve; the review page shows structure and copy.
   await ticks(3);
   assert.equal((await app.run(run.id))!.waiting, 'approve');
-  const review = await (await get(`${runPath}/review`)).text();
+  // The page lists every campaign and shows one of them in full; the first is open, another opens by its link.
+  const firstOpen = await (await get(`${runPath}/review`)).text();
+  assert.match(firstOpen, /Chicken \| 0002/);
+  assert.equal(firstOpen.split('class="adgroup"').length - 1 > 0, true);
+  const chicken = (await app.forRun(run.id).campaigns()).find((c) => c.name.startsWith('Chicken'))!;
+  assert.match(firstOpen, new RegExp(`page=1&c=${chicken.position}#c${chicken.position}">Open</a>|id="c${chicken.position}"`));
+  const review = await (await get(`${runPath}/review?c=${chicken.position}`)).text();
   assert.match(review, /Chicken \| 0002/);
   assert.match(review, /Headline Number 1 \| Headline Number 2/);
-  assert.match(review, /keywords: [^<]*best chicken soup/);
+  assert.match(review, /Ad group: [^<]*<\/b> <span class="muted">· \d+ keywords<\/span><div class="kws">[\s\S]*?best chicken soup/);
   assert.match(review, /Approve and start the upload/);
   // Only the one-time fetch of Google's country and language lists (2 read-only queries); nothing about the run.
   assert.equal(ads.calls.length, 0);
@@ -202,11 +208,13 @@ test('text from the file is shown as text, never as HTML', async () => {
   const started = await post('/runs/new', { ...RUN_FORM, name: '<i>run</i>', review: 'no', domain_id: String(domain.id), csv, step: 'start' });
   const runPath = started.headers.get('location')!;
   await ticks(4);
-  for (const path of ['/', '/domains', runPath, `${runPath}/review`]) {
+  // Without review the run never waits, so the review address leads to the run's "Ad copy" tab.
+  assert.equal((await get(`${runPath}/review`)).headers.get('location'), `${runPath}?tab=copy`);
+  for (const path of ['/', '/domains', runPath, `${runPath}?tab=campaigns`, `${runPath}?tab=copy`, `${runPath}?tab=settings`, `${runPath}/delete`]) {
     const text = await (await get(path)).text();
     assert.doesNotMatch(text, /<script>alert|<img src=x>|<i>run<\/i>|<b>x<\/b>/, path);
   }
-  assert.match(await (await get(`${runPath}/review`)).text(), /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+  assert.match(await (await get(`${runPath}?tab=copy`)).text(), /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
 });
 
 test('CSV reading and writing', () => {
@@ -278,7 +286,7 @@ test('countries and languages: Google\'s lists are loaded once and offered by na
   assert.deepEqual(world.defaults.countries, []);
   assert.match(await (await get(`/runs/new?domain=${world.id}`)).text(), /data-empty="Worldwide \(no country selected\)"[\s\S]*name="countries" value=""/);
   const worldRun = await post('/runs/new', { ...settingsToForm(world.defaults), name: 'World', review: 'yes', domain_id: String(world.id), csv: 'URL,Title,Keyword\nhttps://world.com/1/,Chicken,chicken', step: 'start' });
-  assert.match(await (await get(worldRun.headers.get('location')!)).text(), /Worldwide \(no location targeting\)/);
+  assert.match(await (await get(`${worldRun.headers.get('location')!}?tab=settings`)).text(), /Worldwide \(no location targeting\)/);
 
   // A run with those settings: names on the run page, and Google gets both countries and both languages.
   const started = await post('/runs/new', { ...settingsToForm(domain.defaults), name: 'Names', review: 'no', domain_id: String(domain.id), csv: 'URL,Title,Keyword\nhttps://a.com/1/,Chicken,chicken', step: 'start' });
@@ -303,12 +311,12 @@ test('daily sync can be turned off per run; "Refresh now" still works', async ()
   await ticks(4);
   const first = (await db.get('last_sync'))!;
   assert.ok(first);
-  assert.match(await (await get(runPath)).text(), /Daily sync of Google's review results: <b>on<\/b>/);
+  assert.match(await (await get(`${runPath}?tab=settings`)).text(), /Daily sync of Google's review results: <b>on<\/b>/);
   // A day later the daily sync is due.
   const dayAgo = new Date(Date.now() - 25 * 3600 * 1000).toISOString();
   await db.set('last_sync', dayAgo);
   await post(`${runPath}/action`, { action: 'toggle_daily_sync' });
-  assert.match(await (await get(runPath)).text(), /Daily sync of Google's review results: <b>off<\/b>/);
+  assert.match(await (await get(`${runPath}?tab=settings`)).text(), /Daily sync of Google's review results: <b>off<\/b>/);
   await ticks(2);
   assert.equal(await db.get('last_sync'), dayAgo, 'no daily sync while it is off');
   await post(`${runPath}/action`, { action: 'refresh' });
@@ -329,4 +337,187 @@ test('the run page updates by itself only while the worker has something in prog
   }
   assert.equal(runIsWorking('Waiting for you: confirm the 2 themes', 'themes'), false);
   assert.equal(runIsWorking('Waiting for you: review and approve', 'approve'), false);
+});
+
+// A run with 12 articles in 2 themes, no review, uploaded and enabled.
+async function uploadedRun() {
+  const ctx = await start();
+  await ctx.login();
+  await ctx.post('/domains/new', { ...settingsToForm({ ...DEFAULT_SETTINGS, account: '197-000-0000', labels: ['L'] }), name: 'example.com' });
+  const [domain] = await ctx.app.domains();
+  const lines = ['URL,Title,Keyword'];
+  for (let i = 0; i < 12; i++) lines.push(`https://example.com/${i % 2 ? 'cake' : 'chicken'}-${i}/,${i % 2 ? 'Cake' : 'Chicken'} dish ${i},"${i % 2 ? 'cake' : 'chicken'} recipe ${i}"`);
+  const started = await ctx.post('/runs/new', { ...settingsToForm({ ...domain.defaults, adsPerAdGroup: 3, adGroupsPerCampaign: 1 }), name: 'Buttons', review: 'no', domain_id: String(domain.id), csv: lines.join('\n'), step: 'start' });
+  const runPath = started.headers.get('location')!;
+  const db = ctx.app.forRun(Number(runPath.split('/').pop()));
+  await ctx.ticks(5);
+  const message = async (form: Record<string, string>) => new URL((await ctx.post(`${runPath}/action`, form)).headers.get('location')!, ctx.base).searchParams.get('msg') ?? '';
+  return { ...ctx, runPath, db, domain, message };
+}
+
+test('pause and enable buttons: the whole run from the More menu, one campaign from its row; the button goes back to where it was pressed', async () => {
+  const { get, post, ticks, ads, runPath, db, message } = await uploadedRun();
+  const campaigns = await db.campaigns();
+  assert.equal(campaigns.length, 4);
+  // Nothing is enabled yet: no "Pause campaigns" in the menu, and the row buttons say Enable.
+  let page = await (await get(`${runPath}?tab=campaigns`)).text();
+  assert.doesNotMatch(page, /value="pause_all"/);
+  assert.equal(page.split('value="enable_campaign"').length - 1, 4);
+  assert.match(await message({ action: 'pause_all' }), /Nothing changed: no campaign of this run is enabled/);
+
+  // Enable one campaign from its row; the redirect keeps the tab, the filter and the page.
+  const one = await post(`${runPath}/action`, { action: 'enable_campaign', name: campaigns[1].name, back: '?tab=campaigns&state=paused&page=1' });
+  const location = new URL(one.headers.get('location')!, 'http://x');
+  assert.equal(location.pathname, runPath);
+  assert.equal(location.searchParams.get('tab'), 'campaigns');
+  assert.equal(location.searchParams.get('state'), 'paused');
+  assert.match(location.searchParams.get('msg')!, /will be enabled in Google Ads within a minute/);
+  assert.match(await (await get(`${runPath}?tab=campaigns`)).text(), /Enabling…/);
+  await ticks(1);
+  const enabled = () => ads.live().filter((c) => c.fields.status === 2).map((c) => c.fields.name);
+  assert.deepEqual(enabled(), [campaigns[1].name]);
+  // A "back" that is not a query string of this page is ignored.
+  const evil = await post(`${runPath}/action`, { action: 'enable_campaign', name: campaigns[0].name, back: 'https://evil.example/' });
+  assert.ok(evil.headers.get('location')!.startsWith(`${runPath}?msg=`));
+  // A campaign that is not in the run, or a request that does not fit, changes nothing.
+  assert.match(await message({ action: 'pause_campaign', name: 'No such campaign' }), /Nothing changed: that campaign is not in this run/);
+  assert.match(await message({ action: 'pause_campaign', name: campaigns[3].name }), /Nothing changed: .* is not enabled/);
+  await ticks(1);
+  assert.equal(enabled().length, 2);
+
+  // Pause the whole run.
+  page = await (await get(runPath)).text();
+  assert.match(page, /Pauses the 2 enabled campaigns in Google Ads/);
+  assert.match(await message({ action: 'pause_all' }), /2 enabled campaigns will be paused in Google Ads within a minute/);
+  await ticks(1);
+  assert.equal(enabled().length, 0);
+  page = await (await get(`${runPath}?tab=campaigns&state=enabled`)).text();
+  assert.match(page, /No campaign matches/);
+  // Filter and search on the Campaigns tab.
+  page = await (await get(`${runPath}?tab=campaigns&q=${encodeURIComponent(campaigns[2].name)}`)).text();
+  assert.match(page, /Showing 1 of 1 \(of 4 in the run\)/);
+});
+
+test('stop, resume, retry and duplicate buttons', async () => {
+  const { get, ticks, ads, runPath, db, message, app, post, domain } = await uploadedRun();
+  // Stop: the menu then offers Resume, and "Upload rest"-type work is refused.
+  assert.match(await message({ action: 'stop' }), /^Stopped\./);
+  assert.match(await message({ action: 'stop' }), /Nothing changed: the run is already stopped/);
+  let page = await (await get(runPath)).text();
+  assert.match(page, /Stopped by you/);
+  assert.match(page, /value="resume"/);
+  assert.doesNotMatch(page, /value="stop"/);
+  assert.match(await message({ action: 'retry_failed' }), /Nothing changed: the run is stopped/);
+  await ticks(2);
+  assert.match((await db.run()).status, /^Stopped by you/);
+  assert.match(await message({ action: 'resume' }), /^Resumed\./);
+  await ticks(1);
+  assert.match((await db.run()).status, /^Uploaded \(paused\)/);
+  assert.match(await message({ action: 'resume' }), /Nothing changed: the run is not stopped/);
+
+  // Retry: nothing has failed, so nothing changes and no button is offered.
+  assert.match(await message({ action: 'retry_failed' }), /Nothing changed: nothing has failed/);
+  assert.doesNotMatch(await (await get(`${runPath}?tab=campaigns`)).text(), /value="retry_failed"/);
+  // With a refused ad the button appears, with the count, and the retry puts the ad into its campaign.
+  const url = (await db.allArticles())[0].url;
+  await app.pool.query("UPDATE articles SET ad_status = 'error', ad_id = NULL, error = 'policy' WHERE run_id = $1 AND url = $2", [db.runId, url]);
+  ads.ads = ads.ads.filter((a) => a.url !== url);
+  assert.match(await (await get(`${runPath}?tab=campaigns`)).text(), /Retry failed \(1\)/);
+  assert.match(await message({ action: 'retry_failed' }), /Trying again: 1 ad\./);
+  await ticks(2);
+  assert.equal((await db.article(url))!.ad_status, 'uploaded');
+  assert.equal(ads.ads.filter((a) => a.url === url).length, 1);
+
+  // Duplicate: New run opens with this run's settings (not the domain's), and asks for review again.
+  const form = await (await get(`/runs/new?from=${db.runId}`)).text();
+  assert.match(form, /Settings copied from &quot;Buttons&quot;/);
+  assert.match(form, /name="adGroupsPerCampaign" value="1"/);
+  assert.notEqual(domain.defaults.adGroupsPerCampaign, 1);
+  assert.doesNotMatch(form, /name="review" value="(yes|no)" checked/);
+  assert.equal((await get('/runs/new?from=999')).status, 404);
+  assert.equal((await post(`${runPath}/action`, { action: 'no_such_action' })).status, 400);
+});
+
+test('delete button: only when the run is not working, only with the typed name, and with a choice for the campaigns', async () => {
+  const { get, post, ticks, ads, runPath, db, app, message } = await uploadedRun();
+  const id = db.runId;
+  // The delete page explains both choices, with the real numbers.
+  let page = await (await get(`${runPath}/delete`)).text();
+  assert.match(page, /This run has 4 campaigns and 12 ads in Google Ads account 197-000-0000/);
+  assert.match(page, /value="record"/);
+  assert.match(page, /value="remove"/);
+  // No choice, or the wrong name: nothing is deleted and the page says why.
+  let refused = await post(`${runPath}/action`, { action: 'delete', confirm: 'Buttons' });
+  assert.equal(refused.status, 400);
+  assert.match(await refused.text(), /Choose what happens to the campaigns in Google Ads/);
+  refused = await post(`${runPath}/action`, { action: 'delete', scope: 'remove', confirm: 'buttons' });
+  assert.equal(refused.status, 400);
+  assert.match(await refused.text(), /The name you typed is not the name of this run\. Nothing was deleted\./);
+  await ticks(1);
+  assert.ok(await app.run(id));
+  assert.equal(ads.live().length, 4);
+
+  // Accepted: the run says it is being deleted, its buttons stop working, and the worker removes it.
+  const accepted = await post(`${runPath}/action`, { action: 'delete', scope: 'remove', confirm: 'Buttons' });
+  assert.equal(accepted.status, 303);
+  assert.match(decodeURIComponent(accepted.headers.get('location')!), /^\/\?msg="Buttons" will be deleted within a minute\./);
+  page = await (await get(runPath)).text();
+  assert.match(page, /This run is being deleted, and its campaigns are being removed from Google Ads/);
+  assert.doesNotMatch(page, /aria-label="More actions"/);
+  assert.match(await message({ action: 'pause_all' }), /Nothing changed: this run is being deleted/);
+  await ticks(1);
+  assert.equal(await app.run(id), undefined);
+  assert.equal(ads.live().length, 0);
+  assert.equal((await get(runPath)).status, 404);
+  assert.match(await (await get('/?msg=x')).text(), /No runs yet/);
+});
+
+test('a run that is still working cannot be deleted until it is stopped', async () => {
+  const { app, get, post, login, ticks } = await start();
+  await login();
+  await post('/domains/new', { ...settingsToForm(DEFAULT_SETTINGS), name: 'example.com' });
+  const [domain] = await app.domains();
+  const started = await post('/runs/new', { ...RUN_FORM, review: 'yes', domain_id: String(domain.id), csv: CSV, step: 'start' });
+  const runPath = started.headers.get('location')!;
+  await ticks(3);
+  assert.equal((await app.run(1))!.waiting, 'themes');
+  assert.match(await (await get(runPath)).text(), /Delete run: available once the run is stopped/);
+  assert.match(await (await get(`${runPath}/delete`)).text(), /This run cannot be deleted yet/);
+  const refused = await post(`${runPath}/action`, { action: 'delete', scope: 'record', confirm: 'First run' });
+  assert.equal(refused.status, 400);
+  await post(`${runPath}/action`, { action: 'stop' });
+  // Nothing is in Google Ads, so there is only one choice.
+  const page = await (await get(`${runPath}/delete`)).text();
+  assert.match(page, /This run has nothing in Google Ads/);
+  assert.doesNotMatch(page, /value="remove"/);
+  assert.equal((await post(`${runPath}/action`, { action: 'delete', scope: 'record', confirm: 'First run' })).status, 303);
+  await ticks(1);
+  assert.equal(await app.run(1), undefined);
+});
+
+test('runs list: filters, search and the three tiles', async () => {
+  const { get, runPath } = await uploadedRun();
+  let page = await (await get('/')).text();
+  assert.match(page, /No run is working right now/);
+  assert.match(page, /All 1<\/a>/);
+  assert.match(page, /Done or stopped 1<\/a>/);
+  assert.match(page, /4 of 4 campaigns/);
+  assert.match(page, new RegExp(`href="${runPath}">Buttons</a>`));
+  assert.match(page, /href="\/runs\/new\?from=1">Duplicate<\/a>/);
+  page = await (await get('/?filter=waiting')).text();
+  assert.match(page, /No run matches/);
+  page = await (await get('/?q=nothing-like-this')).text();
+  assert.match(page, /No run matches/);
+  page = await (await get('/?q=butt')).text();
+  assert.match(page, /Buttons<\/a>/);
+});
+
+test('every page carries the new name and the theme switch; the old name is gone', async () => {
+  const { get, runPath } = await uploadedRun();
+  for (const path of ['/', '/domains', '/domains/new', '/runs/new', '/runs/new?domain=1', runPath, `${runPath}?tab=campaigns`, `${runPath}?tab=copy`, `${runPath}?tab=settings`, `${runPath}/delete`]) {
+    const text = await (await get(path)).text();
+    assert.match(text, /· Ads Buddy AI<\/title>/, path);
+    assert.match(text, /data-set-theme="dark"/, path);
+    assert.doesNotMatch(text, /Campaign Builder/, path);
+  }
 });

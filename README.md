@@ -1,4 +1,4 @@
-# Campaign Builder
+# Ads Buddy AI (repo: campaign-builder)
 
 A dashboard that turns a list of article URLs into **paused** Google Ads search campaigns
 (responsive search ads), for any domain and any ad account under the MCC.
@@ -77,3 +77,15 @@ npm run typecheck
 
 The tests use an in-memory Google Ads account and a fake batch client (`test/fakes.ts`); every operation is checked
 against the Google Ads API message definitions. They never call Google or Anthropic.
+
+## Buttons on a run (since the redesign)
+
+| Button | What it does |
+|---|---|
+| Pause campaigns (More menu), Pause / Enable on a row | The dashboard marks the campaigns; the worker changes them in Google Ads on its next pass (1 operation per campaign). |
+| Stop run / Resume run | A stopped run writes no ad copy and uploads nothing. Pause, enable and the sync still work for what is already in Google Ads. |
+| Retry failed | Campaigns that were not created, articles with no ad copy, and ads Google refused in an existing campaign get a fresh set of tries. |
+| Duplicate run | Opens New run with the run's settings. |
+| Delete run | Only for a run that is stopped or whose uploads are over; the run name must be typed. Either the run alone is forgotten, or its campaigns and budgets are first removed from Google Ads. If the removal fails, nothing is deleted. |
+
+The app's name in the pages is Ads Buddy AI. The repo, the package, the session cookie (`cb`) and the Railway services keep their names.

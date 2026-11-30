@@ -1,14 +1,14 @@
 // The dashboard: plain server-rendered pages over node:http. One password, one signed session cookie.
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { createHmac, createHash, timingSafeEqual } from 'node:crypto';
-import type { AppDb, RunRow } from './db.ts';
+import type { AppDb, CampaignRow, RunDb, RunRow } from './db.ts';
 import { readInput, toCsv } from './csv.ts';
 import { reportRows } from './report.ts';
 import { cleanThemes, OTHER_THEME } from './grouping.ts';
-import { dailyCap, DAILY_SYNC_DAYS } from './engine.ts';
+import { dailyCap, DAILY_SYNC_DAYS, STOPPED_STATUS } from './engine.ts';
 import { DEFAULT_SETTINGS, parseSettings, settingsToForm, type RunSettings } from './settings.ts';
 import { listProblems, loadLists, namesOf, type Lists } from './lists.ts';
-import { chip, esc, fmtDate, page, problemsBox, settingsFields, statusChip } from './views.ts';
+import { big, brand, dot, esc, fmtDate, fmtDay, head, icon, kv, page, pill, plural, problemsBox, ring, searchBox, settingsFields, statusChip, statusTone, tile } from './views.ts';
 import { log } from './log.ts';
 
 export interface WebOptions {
@@ -18,7 +18,9 @@ export interface WebOptions {
 
 const SESSION_DAYS = 30;
 const MAX_BODY = 40 * 1024 * 1024;
-const REVIEW_PAGE_SIZE = 20;
+const REVIEW_PAGE_SIZE = 20; // campaigns per page of the structure; one of them is open at a time
+const CAMPAIGNS_PAGE_SIZE = 50;
+const RUNS_PAGE_SIZE = 50;
 
 type Form = Record<string, string>;
 
@@ -67,7 +69,9 @@ export const RUN_PAGE_REFRESH_SCRIPT = `<script>
       if (!html) return;
       var next = new DOMParser().parseFromString(html, 'text/html').querySelector('main');
       var now = document.querySelector('main');
-      if (next && now && next.innerHTML !== now.innerHTML) now.innerHTML = next.innerHTML;
+      var active = document.activeElement;
+      var busy = (active && now && now.contains(active) && /^(INPUT|TEXTAREA|SELECT)$/.test(active.tagName)) || (now && now.querySelector('details.menu[open]'));
+      if (next && now && !busy && next.innerHTML !== now.innerHTML) now.innerHTML = next.innerHTML;
     }).catch(function () {});
   }, ${RUN_PAGE_REFRESH_SECONDS} * 1000);
 })();
@@ -98,6 +102,7 @@ export function createWeb(app: AppDb, options: WebOptions): Server {
       res.end(body);
     };
     const redirect = (to: string, headers: Record<string, string> = {}) => send(303, '', { location: to, ...headers });
+    const q = (name: string) => url.searchParams.get(name) ?? '';
 
     if (path === '/health') return send(200, 'ok', { 'content-type': 'text/plain' });
 
@@ -122,12 +127,13 @@ export function createWeb(app: AppDb, options: WebOptions): Server {
     if (!signedIn(req)) return redirect('/login');
     if (path === '/logout' && method === 'POST') return redirect('/login', { 'set-cookie': 'cb=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0' });
 
-    // ---------- overview ----------
-    if (path === '/' && method === 'GET') return send(200, await overviewPage());
+    // ---------- runs list ----------
+    const listView = { filter: q('filter'), search: q('q').trim(), pageNumber: Math.max(1, Number(q('page')) || 1), message: q('msg') };
+    if (path === '/' && method === 'GET') return send(200, await overviewPage(listView));
     if (path === '/settings/cap' && method === 'POST') {
       const form = await readForm(req);
       const cap = Number((form.cap ?? '').trim());
-      if (!Number.isInteger(cap) || cap < 100 || cap > 15000) return send(400, await overviewPage(`Daily cap: "${form.cap}" is not a whole number from 100 to 15000 (Google's limit for the token is 15,000 a day).`));
+      if (!Number.isInteger(cap) || cap < 100 || cap > 15000) return send(400, await overviewPage(listView, `Daily cap: "${form.cap}" is not a whole number from 100 to 15000 (Google's limit for the token is 15,000 a day).`));
       await app.setSetting('daily_cap', String(cap));
       return redirect('/');
     }
@@ -159,11 +165,15 @@ export function createWeb(app: AppDb, options: WebOptions): Server {
     if (path === '/runs/new') {
       if (method === 'GET') {
         const domains = await app.domains();
-        const domain = domains.find((d) => String(d.id) === url.searchParams.get('domain'));
+        // "Duplicate run": the form opens with another run's settings.
+        const source = q('from') ? await app.run(Number(q('from'))) : undefined;
+        if (q('from') && !source) throw new HttpError(404, 'Run not found');
+        const domain = domains.find((d) => (source ? d.id === source.domain_id : String(d.id) === q('domain')));
         if (!domain) return send(200, pickDomainPage(domains));
-        const values = settingsToForm({ ...DEFAULT_SETTINGS, ...domain.defaults });
+        const values = settingsToForm(source ? { ...DEFAULT_SETTINGS, ...source.settings } : { ...DEFAULT_SETTINGS, ...domain.defaults });
         delete values.review; // asked on every run, never pre-filled
-        return send(200, runForm(domain.id, domain.name, { ...values, name: '' }, '', [], false, await loadLists(app)));
+        const note = source ? `Settings copied from "${source.name}". Choose the new file and check the campaign name pattern: Google does not allow two campaigns with the same name in one account.` : '';
+        return send(200, runForm(domain.id, domain.name, { ...values, name: '' }, '', [], false, await loadLists(app), note));
       }
       const form = await readForm(req);
       const domain = await app.domain(Number(form.domain_id));
@@ -178,20 +188,26 @@ export function createWeb(app: AppDb, options: WebOptions): Server {
       for (const p of input.problems) problems.push(`Articles: ${p}`);
       const earlier = problems.length === 0 ? await app.urlsInEarlierRuns(input.articles.map((a) => a.url)) : [];
       const summary = input.problems.length === 0 ? importSummary(input.articles.length, input.skipped, earlier) : '';
-      if (problems.length > 0 || form.step !== 'start') return send(problems.length > 0 ? 400 : 200, runForm(domain.id, domain.name, form, summary, problems, problems.length === 0, lists));
+      if (problems.length > 0 || form.step !== 'start') return send(problems.length > 0 ? 400 : 200, runForm(domain.id, domain.name, form, summary, problems, problems.length === 0, lists, ''));
       const runId = await app.createRun(domain.id, name, settings, input.articles, input.skipped);
       log(`run ${runId} created: "${name}" for ${domain.name}, ${input.articles.length} articles, ${input.skipped.length} rows not created`);
       return redirect(`/runs/${runId}`);
     }
 
     // ---------- one run ----------
-    const runMatch = path.match(/^\/runs\/(\d+)(\/review|\/report\.csv|\/action)?$/);
+    const runMatch = path.match(/^\/runs\/(\d+)(\/review|\/report\.csv|\/action|\/delete)?$/);
     if (runMatch) {
       const run = await app.run(Number(runMatch[1]));
       if (!run) throw new HttpError(404, 'Run not found');
       const sub = runMatch[2] ?? '';
-      if (sub === '' && method === 'GET') return send(200, await runPage(run, url.searchParams.get('msg') ?? ''));
-      if (sub === '/review' && method === 'GET') return send(200, await reviewPage(run, Math.max(1, Number(url.searchParams.get('page')) || 1)));
+      const view: RunView = { tab: q('tab'), state: q('state'), search: q('q').trim(), pageNumber: Math.max(1, Number(q('page')) || 1), open: q('c'), message: q('msg') };
+      if (sub === '' && method === 'GET') return send(200, await runPage(run, view));
+      if (sub === '/review' && method === 'GET') {
+        // The review pages exist while the run waits for the user; otherwise the same content is the "Ad copy" tab.
+        if (!run.waiting) return redirect(`/runs/${run.id}?tab=copy`);
+        return send(200, await reviewPage(run, view));
+      }
+      if (sub === '/delete' && method === 'GET') return send(200, await deletePage(run, ''));
       if (sub === '/report.csv' && method === 'GET') {
         const csv = toCsv(await reportRows(app.forRun(run.id)));
         res.writeHead(200, { 'content-type': 'text/csv; charset=utf-8', 'content-disposition': `attachment; filename="run-${run.id}-report.csv"`, 'cache-control': 'no-store' });
@@ -200,26 +216,63 @@ export function createWeb(app: AppDb, options: WebOptions): Server {
       }
       if (sub === '/action' && method === 'POST') {
         const form = await readForm(req);
+        if (form.action === 'delete') {
+          const problem = await requestDelete(run, form);
+          if (problem) return send(400, await deletePage(run, problem));
+          return redirect(`/?msg=${encodeURIComponent(`"${run.name}" will be deleted within a minute.`)}`);
+        }
         const message = await runAction(run, form);
-        return redirect(`/runs/${run.id}?msg=${encodeURIComponent(message)}`);
+        // Back to where the button was (tab, filter, page). Only a query string of this page is accepted.
+        const back = /^\?[A-Za-z0-9_=&%.+~-]*$/.test(form.back ?? '') ? new URLSearchParams(form.back!.slice(1)) : new URLSearchParams();
+        back.delete('msg');
+        const kept = [...back].map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}&`).join('');
+        return redirect(`/runs/${run.id}?${kept}msg=${encodeURIComponent(message)}`);
       }
     }
     throw new HttpError(404, 'Page not found');
   }
 
   // ---------- actions (the dashboard's buttons) ----------
+  // May the run be deleted now? Only when the worker has nothing in progress for it: stopped by the user,
+  // or with every upload over. A run that is still working, or waiting for the user, has to be stopped first.
+  function deletable(run: RunRow, state: Record<string, string>): boolean {
+    return state.stopped === '1' || /^(Stopped|Uploaded|Nothing was uploaded)/.test(run.status);
+  }
+
+  // Returns a problem to show on the delete page, or '' when the delete was accepted.
+  async function requestDelete(run: RunRow, form: Form): Promise<string> {
+    const db = app.forRun(run.id);
+    const state = await db.state();
+    if (state.delete_requested === 'record' || state.delete_requested === 'remove') return '';
+    if (!deletable(run, state)) return 'This run is still working. Stop it first, then delete it.';
+    if (form.scope !== 'record' && form.scope !== 'remove') return 'Choose what happens to the campaigns in Google Ads.';
+    if ((form.confirm ?? '').trim() !== run.name.trim()) return 'The name you typed is not the name of this run. Nothing was deleted.';
+    await db.set('delete_requested', form.scope);
+    await db.setFinished(false);
+    await db.setStatus(form.scope === 'remove' ? 'Deleting: removing the campaigns from Google Ads' : 'Deleting');
+    log(`run ${run.id}: delete requested (${form.scope})`);
+    return '';
+  }
+
   // Each button only works in the state it belongs to; otherwise it changes nothing and says why.
   async function runAction(run: RunRow, form: Form): Promise<string> {
     const db = app.forRun(run.id);
     const state = await db.state();
+    if (state.delete_requested === 'record' || state.delete_requested === 'remove') return 'Nothing changed: this run is being deleted.';
     const campaigns = await db.campaigns();
     const cleared = !run.settings.review || state.approved === '1';
+    const stopped = state.stopped === '1';
     const waveReady = (wave: 'pilot' | 'rest') => campaigns.some((c) => c.wave === wave && c.status === 'uploaded' && !c.enabled_at);
     const go = async (key: string, value: string, status: string | undefined, message: string) => {
       await db.set(key, value);
       await db.setFinished(false);
       if (status) await db.setStatus(status);
       log(`run ${run.id}: ${form.action}`);
+      return message;
+    };
+    const asked = async (count: number, message: string) => {
+      await db.setFinished(false);
+      log(`run ${run.id}: ${form.action} (${count} campaigns)`);
       return message;
     };
     switch (form.action) {
@@ -235,6 +288,7 @@ export function createWeb(app: AppDb, options: WebOptions): Server {
         if (run.waiting !== 'approve') return 'Nothing changed: the run is not waiting for approval.';
         return go('approved', '1', 'Approved: starting the upload', 'Approved. Campaigns will be created paused.');
       case 'upload_rest':
+        if (stopped) return 'Nothing changed: the run is stopped. Resume it first.';
         if (run.settings.pilot === 0 || !cleared || state.grouped !== '1') return 'Nothing changed: "Upload rest" is not available for this run now.';
         if (state.upload_rest === '1') return 'Nothing changed: "Upload rest" was already asked.';
         return go('upload_rest', '1', undefined, 'The rest will be uploaded (paused) once every pilot campaign is done.');
@@ -243,6 +297,35 @@ export function createWeb(app: AppDb, options: WebOptions): Server {
         const wave = form.action === 'enable_pilot' ? 'pilot' : 'rest';
         if (!waveReady(wave)) return 'Nothing changed: there are no uploaded campaigns waiting to be enabled.';
         return go(`enable_${wave}`, 'requested', undefined, 'The campaigns will be enabled within a minute.');
+      }
+      case 'pause_all': {
+        const count = await db.requestCampaigns('pause');
+        if (count === 0) return 'Nothing changed: no campaign of this run is enabled.';
+        return asked(count, `${plural(count, 'enabled campaign')} will be paused in Google Ads within a minute.`);
+      }
+      case 'pause_campaign':
+      case 'enable_campaign': {
+        const request = form.action === 'pause_campaign' ? 'pause' : 'enable';
+        const campaign = campaigns.find((c) => c.name === form.name);
+        if (!campaign) return 'Nothing changed: that campaign is not in this run.';
+        const count = await db.requestCampaigns(request, [campaign.name]);
+        if (count === 0) return `Nothing changed: "${campaign.name}" ${request === 'pause' ? 'is not enabled' : 'is not an uploaded, paused campaign'}.`;
+        return asked(1, `"${campaign.name}" will be ${request === 'pause' ? 'paused' : 'enabled'} in Google Ads within a minute.`);
+      }
+      case 'stop':
+        if (stopped) return 'Nothing changed: the run is already stopped.';
+        return go('stopped', '1', STOPPED_STATUS, 'Stopped. Nothing more is written or uploaded. What is in Google Ads stays as it is.');
+      case 'resume':
+        if (!stopped) return 'Nothing changed: the run is not stopped.';
+        return go('stopped', '0', 'Resuming', 'Resumed. The run carries on within a minute.');
+      case 'retry_failed': {
+        if (stopped) return 'Nothing changed: the run is stopped. Resume it first.';
+        const retried = await db.retryFailed();
+        if (retried.campaigns + retried.ads + retried.copy === 0) return 'Nothing changed: nothing has failed.';
+        await db.setFinished(false);
+        log(`run ${run.id}: retry_failed (${retried.campaigns} campaigns, ${retried.ads} ads, ${retried.copy} articles without copy)`);
+        const parts = [retried.campaigns ? plural(retried.campaigns, 'campaign') : '', retried.ads ? plural(retried.ads, 'ad') : '', retried.copy ? `ad copy for ${plural(retried.copy, 'article')}` : ''].filter(Boolean);
+        return `Trying again: ${parts.join(', ')}.`;
       }
       case 'refresh':
         if (!campaigns.some((c) => c.status === 'uploaded')) return 'Nothing changed: nothing is uploaded yet.';
@@ -267,54 +350,121 @@ export function createWeb(app: AppDb, options: WebOptions): Server {
     return page(
       'Sign in',
       '',
-      `<div class="card login"><h1>Campaign Builder</h1><p class="sub">Sign in to continue.</p>${error ? `<div class="note bad">${esc(error)}</div>` : ''}
+      `<div class="login"><div class="bento">
+${tile(`<div class="stack" style="min-height:260px"><div>${brand()}</div><div style="font-size:26px;font-weight:700;letter-spacing:-.02em">From a file of articles to performing Google Ads campaigns.</div></div>`, 's6 accent')}
+${tile(
+  `<div class="stack"><h1 style="font-size:22px">Sign in</h1>${error ? `<div class="note bad">${esc(error)}</div>` : ''}
 <form method="post" action="/login"><label for="password">Password</label><input type="password" id="password" name="password" autofocus required>
-<p style="margin-top:14px"><button>Sign in</button></p></form></div>`,
+<p style="margin:14px 0 0"><button style="width:100%">${icon('lock')}Sign in</button></p></form>
+<p class="hint">10 wrong passwords lock sign-in for 15 minutes.</p></div>`,
+  's6',
+)}</div></div>`,
       false,
     );
   }
 
-  async function overviewPage(error = ''): Promise<string> {
+  // How far a run is, for the runs list and the ring on the run page.
+  function progressOf(stats: { articles: number; copy_done: number; campaigns: number; uploaded: number }): { percent: number; text: string } {
+    if (stats.campaigns > 0) return { percent: (100 * stats.uploaded) / stats.campaigns, text: `${stats.uploaded.toLocaleString('en-US')} of ${stats.campaigns.toLocaleString('en-US')} campaigns` };
+    if (stats.articles > 0) return { percent: (100 * stats.copy_done) / stats.articles, text: `ad copy for ${stats.copy_done.toLocaleString('en-US')} of ${stats.articles.toLocaleString('en-US')} articles` };
+    return { percent: 0, text: '' };
+  }
+
+  const avatarTone = (tone: string) => (tone === 'acc' ? '' : tone);
+
+  async function overviewPage(view: { filter: string; search: string; pageNumber: number; message: string }, error = ''): Promise<string> {
     const runs = await app.runs();
+    const stats = await app.runStats();
     const used = await app.opsLast24h();
     const cap = await dailyCap(app);
     const quotaUntil = await app.getSetting('google_quota_until');
     const waitingQuota = quotaUntil && Date.parse(quotaUntil) > Date.now();
     const listsError = (await loadLists(app)) ? '' : await app.getSetting('google_lists_error');
-    const rows = runs
-      .map(
-        (r) => `<tr><td><a href="/runs/${r.id}">${esc(r.name)}</a></td><td>${esc(r.domain_name)}</td><td>${esc(r.settings.account)}</td><td>${statusChip(r.status, r.waiting)}</td><td>${fmtDate(r.created_at)}</td></tr>`,
-      )
+    const none = { articles: 0, copy_done: 0, campaigns: 0, uploaded: 0, enabled: 0 };
+    const kindOf = (r: RunRow) => (r.waiting ? 'waiting' : runIsWorking(r.status, r.waiting) ? 'working' : 'done');
+    const countOf = (kind: string) => runs.filter((r) => kindOf(r) === kind).length;
+    const working = runs.find((r) => kindOf(r) === 'working');
+    const waiting = runs.filter((r) => kindOf(r) === 'waiting');
+    const filter = ['working', 'waiting', 'done'].includes(view.filter) ? view.filter : '';
+    const needle = view.search.toLowerCase();
+    const matching = runs.filter((r) => (!filter || kindOf(r) === filter) && (!needle || r.name.toLowerCase().includes(needle) || r.domain_name.toLowerCase().includes(needle) || r.settings.account.includes(needle)));
+    const pages = Math.max(1, Math.ceil(matching.length / RUNS_PAGE_SIZE));
+    const current = Math.min(view.pageNumber, pages);
+    const shown = matching.slice((current - 1) * RUNS_PAGE_SIZE, current * RUNS_PAGE_SIZE);
+    const link = (params: Record<string, string>) => {
+      const p = new URLSearchParams({ ...(filter ? { filter } : {}), ...(view.search ? { q: view.search } : {}), ...params });
+      for (const [k, v] of [...p]) if (!v) p.delete(k);
+      const text = p.toString();
+      return text ? `/?${text}` : '/';
+    };
+    const tab = (key: string, label: string, n: number) => `<a href="${link({ filter: key, page: '' })}" class="${filter === key ? 'on' : ''}">${label} ${n}</a>`;
+    const rows = shown
+      .map((r) => {
+        const tone = statusTone(r.status, r.waiting);
+        const progress = progressOf(stats.get(r.id) ?? none);
+        return `<tr><td><div class="runcell"><span class="avatar ${avatarTone(tone)}" aria-hidden="true">${esc((r.domain_name[0] ?? '?').toUpperCase())}</span><div style="min-width:0"><a class="name" href="/runs/${r.id}">${esc(r.name)}</a>
+<div class="meta"><span>${icon('globe', 13)}${esc(r.domain_name)}</span><span>${icon('id', 13)}<span class="num">${esc(r.settings.account)}</span></span><span>${icon('cal', 13)}${fmtDay(r.created_at)}</span></div></div></div></td>
+<td>${dot(r.status.length > 60 ? `${r.status.slice(0, 60)}…` : r.status, tone)}</td><td class="muted">${esc(progress.text)}</td><td class="num">${(stats.get(r.id) ?? none).articles.toLocaleString('en-US')}</td>
+<td><div class="row end nowrap"><a class="btn mini" href="/runs/${r.id}">Open</a><a class="btn mini" href="/runs/new?from=${r.id}">Duplicate</a></div></td></tr>`;
+      })
       .join('');
+    const workingProgress = working ? progressOf(stats.get(working.id) ?? none) : undefined;
     return page(
       'Runs',
       'runs',
-      `<h1>Runs</h1><p class="sub">Every run, newest first.</p>
+      `${head('Runs', 'Each run turns one file of articles into paused Google Ads campaigns.', `<a class="btn" href="/runs/new">${icon('plus')}New run</a>`)}
+${view.message ? `<div class="note ok">${esc(view.message)}</div>` : ''}
 ${error ? `<div class="note bad">${esc(error)}</div>` : ''}
 ${listsError ? `<div class="note warn">Google's lists of countries and languages could not be loaded yet, so the forms take codes (US, en) for now. It is tried again every 30 minutes. Reason: ${esc(listsError)}</div>` : ''}
 ${waitingQuota ? `<div class="note warn">Google's daily API limit for the developer token is used up. Uploads resume at ${esc(fmtDate(quotaUntil))}.</div>` : ''}
-<div class="card"><h2>Google Ads API operations</h2>
-<div class="actions"><div><b>${used.toLocaleString('en-US')}</b> used in the last 24 hours by this app, of a daily cap of <b>${cap.toLocaleString('en-US')}</b>.</div>
-<form class="inline actions" method="post" action="/settings/cap"><input type="text" name="cap" value="${cap}" style="width:110px" aria-label="Daily cap"><button class="quiet">Save cap</button></form></div>
-<p class="hint">Google allows 15,000 operations a day for the developer token, shared with every other tool on it (the display pipeline, the Faith and Kitchen services). This app only counts its own.</p></div>
-<div class="card">${runs.length === 0 ? '<p class="muted">No runs yet. <a href="/runs/new">Start one</a>.</p>' : `<table><tr><th>Run</th><th>Domain</th><th>Account</th><th>Status</th><th>Created</th></tr>${rows}</table>`}</div>`,
+<div class="bento">
+${tile(
+  working && workingProgress
+    ? `<div class="row" style="gap:24px">${ring(workingProgress.percent, 116)}<div style="min-width:0;flex:1"><div class="lbl">In progress</div><a class="title2" style="display:block;color:var(--text)" href="/runs/${working.id}">${esc(working.name)}</a><div class="muted" style="margin-top:6px">${esc(working.status.length > 80 ? `${working.status.slice(0, 80)}…` : working.status)}</div></div></div>`
+    : `<div class="stack"><div><div class="lbl">In progress</div><div class="title2">No run is working right now</div></div><div class="muted">A run shows here while it writes ad copy or uploads.</div></div>`,
+  's6',
+)}
+${
+  waiting.length > 0
+    ? tile(`<div class="stack"><div><div class="lbl">Waiting for you</div><div class="title2" style="font-size:20px;margin-top:4px">${waiting.length === 1 ? '1 run needs you' : `${waiting.length} runs need you`}</div></div><div><a class="btn white" href="/runs/${waiting[0].id}/review">${icon('arrow', 14)}Review</a></div></div>`, 's3 accent')
+    : tile(`<div class="stack"><div><div class="lbl">Waiting for you</div><div class="title2" style="font-size:20px;margin-top:4px">Nothing</div></div><div class="muted small">Runs that need a confirmation or an approval show here.</div></div>`, 's3')
+}
+${tile(
+  `${big(used, `Google Ads operations in the last 24 hours, of ${cap.toLocaleString('en-US')}`)}
+<details style="margin-top:10px"><summary class="small" style="cursor:pointer;color:var(--accent);font-weight:600">Change the daily cap</summary>
+<form class="row" method="post" action="/settings/cap" style="margin-top:10px"><input type="text" name="cap" value="${cap}" style="width:110px" aria-label="Daily cap"><button class="quiet">Save cap</button></form>
+<p class="hint">Google allows 15,000 operations a day for the developer token, shared with every other tool on it (the display pipeline, the Faith and Kitchen services). This app only counts its own.</p></details>`,
+  's3',
+)}
+${tile(
+  runs.length === 0
+    ? `<p class="muted" style="margin:0">No runs yet. <a href="/runs/new">Start one</a>.</p>`
+    : `<div class="row between" style="margin-bottom:8px"><div class="tabs"><a href="${link({ filter: '', page: '' })}" class="${filter === '' ? 'on' : ''}">All ${runs.length}</a>${tab('working', 'In progress', countOf('working'))}${tab('waiting', 'Waiting for you', countOf('waiting'))}${tab('done', 'Done or stopped', countOf('done'))}</div>
+<form method="get" action="/" class="row">${filter ? `<input type="hidden" name="filter" value="${filter}">` : ''}${searchBox('q', view.search, 'Search runs')}</form></div>
+${shown.length === 0 ? '<p class="muted" style="margin:12px 14px">No run matches.</p>' : `<div class="scroll"><table><thead><tr><th>Run</th><th>Status</th><th>Progress</th><th class="num">Articles</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`}
+${pages > 1 ? `<div class="pager"><span>Page ${current} of ${pages}</span><span>${current > 1 ? `<a href="${link({ page: String(current - 1) })}">Previous</a>` : ''}${current > 1 && current < pages ? ' · ' : ''}${current < pages ? `<a href="${link({ page: String(current + 1) })}">Next</a>` : ''}</span></div>` : ''}`,
+  'tight',
+)}</div>`,
     );
   }
 
   async function domainsPage(): Promise<string> {
     const domains = await app.domains();
-    const rows = domains
-      .map(
-        (d) =>
-          `<tr><td><a href="/domains/${d.id}">${esc(d.name)}</a></td><td>${esc(d.defaults.account)}</td><td>${esc((d.defaults.labels ?? []).join(', '))}</td><td class="num">${d.last_number}</td><td><a href="/runs/new?domain=${d.id}">New run</a></td></tr>`,
+    const tiles = domains
+      .map((d) =>
+        tile(
+          `<div class="stack"><div><a class="title2" style="font-size:20px;color:var(--text)" href="/domains/${d.id}">${esc(d.name)}</a><div class="muted" style="margin-top:4px">${d.defaults.account ? `Account ${esc(d.defaults.account)}` : 'No account set'}</div>
+<div class="row" style="gap:6px;margin-top:12px">${(d.defaults.labels ?? []).map((l) => pill(l, 'n')).join('')}</div></div>
+<div class="row between"><span class="muted small">Last campaign number <span class="num">${d.last_number}</span></span><div class="row"><a class="btn mini" href="/domains/${d.id}">Edit defaults</a><a class="btn mini" href="/runs/new?domain=${d.id}">New run</a></div></div></div>`,
+          's4',
+        ),
       )
       .join('');
     return page(
       'Domains',
       'domains',
-      `<h1>Domains</h1><p class="sub">Each domain keeps the default settings its runs start from.</p>
-<div class="card">${domains.length === 0 ? '<p class="muted">No domains yet.</p>' : `<table><tr><th>Domain</th><th>Account</th><th>Labels</th><th class="num">Last campaign number</th><th></th></tr>${rows}</table>`}</div>
-<a class="btn" href="/domains/new">Add a domain</a>`,
+      `${head('Domains', 'Each domain keeps the default settings its runs start from.', `<a class="btn" href="/domains/new">${icon('plus')}Add a domain</a>`)}
+<div class="bento">${tiles}${tile(domains.length === 0 ? `<div style="text-align:center"><p class="muted">No domains yet.</p><a href="/domains/new" style="font-weight:600">${icon('plus')} Add a domain</a></div>` : `<a href="/domains/new" class="row" style="font-weight:600">${icon('plus')}Add a domain</a>`, 's4 dashed')}</div>`,
     );
   }
 
@@ -331,51 +481,60 @@ ${waitingQuota ? `<div class="note warn">Google's daily API limit for the develo
     return page(
       title,
       'domains',
-      `<h1>${esc(title)}</h1><p class="sub">Defaults for this domain's runs. Every run can change them for itself.</p>${problemsBox(problems)}
-<form method="post" action="${action}"><div class="card"><div class="fields"><div><label for="name">Domain name</label><input type="text" id="name" name="name" value="${esc(name)}" required><p class="hint">e.g. ponly.com</p></div></div></div>
-<div class="card"><h2>Default settings</h2>${settingsFields(values, false, lists)}</div><div class="actions"><button>Save</button><a class="btn quiet" href="/domains">Cancel</a></div></form>`,
+      `<form method="post" action="${action}" style="display:contents">${head(title, "Defaults for this domain's runs. Every run can change them for itself.", `<a class="btn quiet" href="/domains">Cancel</a><button>${icon('check')}Save</button>`)}${problemsBox(problems)}
+<div class="bento">${tile(`<label for="name">Domain name</label><input type="text" id="name" name="name" value="${esc(name)}" required><p class="hint">e.g. ponly.com</p>`)}
+${settingsFields(values, false, lists)}</div></form>`,
     );
   }
 
-  function pickDomainPage(domains: { id: number; name: string }[]): string {
+  function pickDomainPage(domains: { id: number; name: string; defaults: RunSettings }[]): string {
     return page(
       'New run',
       'new',
-      `<h1>New run</h1><p class="sub">Pick the domain this list of articles belongs to.</p>
-<div class="card">${domains.length === 0 ? '<p class="muted">Add a domain first.</p><a class="btn" href="/domains/new">Add a domain</a>' : `<table>${domains.map((d) => `<tr><td><a href="/runs/new?domain=${d.id}">${esc(d.name)}</a></td></tr>`).join('')}</table>`}</div>`,
+      `${head('New run', 'Pick the domain this list of articles belongs to.')}
+<div class="bento">${
+        domains.length === 0
+          ? tile('<p class="muted">Add a domain first.</p><a class="btn" href="/domains/new">Add a domain</a>', 's6')
+          : domains.map((d) => tile(`<div class="stack"><div><div class="title2" style="font-size:20px">${esc(d.name)}</div><div class="muted" style="margin-top:4px">${d.defaults.account ? `Account ${esc(d.defaults.account)}` : 'No account set'}</div></div><div><a class="btn" href="/runs/new?domain=${d.id}">${icon('arrow', 14)}Use this domain</a></div></div>`, 's4')).join('')
+      }</div>`,
     );
   }
 
   function importSummary(count: number, skipped: { row_number: number; url: string; reason: string }[], earlier: { url: string; run_id: number; run_name: string }[]): string {
     const skippedRows = skipped.slice(0, 50).map((s) => `<tr><td class="num">${s.row_number}</td><td>${esc(s.url)}</td><td>${esc(s.reason)}</td></tr>`).join('');
     const earlierRows = earlier.slice(0, 50).map((e) => `<tr><td>${esc(e.url)}</td><td><a href="/runs/${e.run_id}">${esc(e.run_name)}</a></td></tr>`).join('');
-    return `<div class="card"><h2>What the file holds</h2><p><b>${count.toLocaleString('en-US')}</b> articles will become ads.</p>
+    return tile(`<h2>What the file holds</h2><p style="margin:0 0 12px"><b>${count.toLocaleString('en-US')}</b> articles will become ads.</p>
 ${
   skipped.length > 0
-    ? `<div class="note warn"><b>${skipped.length} rows can't become an ad.</b> They are listed in the run's final report.${skipped.length > 50 ? ' The first 50:' : ''}</div><table><tr><th class="num">Row</th><th>URL</th><th>Reason</th></tr>${skippedRows}</table>`
-    : '<p class="muted">Every row has a URL, a title and a keyword, and no URL is repeated.</p>'
+    ? `<div class="note warn"><b>${skipped.length} rows can't become an ad.</b> They are listed in the run's final report.${skipped.length > 50 ? ' The first 50:' : ''}</div><div class="scroll"><table><tr><th class="num">Row</th><th>URL</th><th>Reason</th></tr>${skippedRows}</table></div>`
+    : '<p class="muted" style="margin:0">Every row has a URL, a title and a keyword, and no URL is repeated.</p>'
 }
 ${
   earlier.length > 0
-    ? `<div class="note warn" style="margin-top:14px"><b>Warning: ${earlier.length} URLs are already in an earlier run.</b> They are allowed and will get a new ad in this run.${earlier.length > 50 ? ' The first 50:' : ''}</div><table><tr><th>URL</th><th>Earlier run</th></tr>${earlierRows}</table>`
+    ? `<div class="note warn" style="margin-top:14px"><b>Warning: ${earlier.length} URLs are already in an earlier run.</b> They are allowed and will get a new ad in this run.${earlier.length > 50 ? ' The first 50:' : ''}</div><div class="scroll"><table><tr><th>URL</th><th>Earlier run</th></tr>${earlierRows}</table></div>`
     : ''
-}</div>`;
+}`);
   }
 
-  function runForm(domainId: number, domainName: string, values: Form, summary: string, problems: string[], checked: boolean, lists: Lists | undefined): string {
+  function runForm(domainId: number, domainName: string, values: Form, summary: string, problems: string[], checked: boolean, lists: Lists | undefined, note: string): string {
     return page(
       'New run',
       'new',
-      `<h1>New run for ${esc(domainName)}</h1><p class="sub">Upload the articles, set this run's options, check the file, then start.</p>${problemsBox(problems)}${summary}
-<form method="post" action="/runs/new" id="run"><input type="hidden" name="domain_id" value="${domainId}">
-<div class="card"><h2>Articles</h2><div class="fields">
-<div><label for="name">Run name</label><input type="text" id="name" name="name" value="${esc(values.name ?? '')}" required><p class="hint">For your own reference, e.g. "Kitchen batch 2".</p></div>
-<div><label for="file">CSV file</label><input type="file" id="file" accept=".csv,text/csv"><p class="hint">Columns: URL, Title, Keyword. Several keywords for one URL: in the Keyword cell, separated by commas.</p></div>
-<div class="wide"><label for="csv">Rows</label><textarea id="csv" name="csv" placeholder="Choose a file above, or paste the CSV here (first line: URL,Title,Keyword)">${esc(values.csv ?? '')}</textarea></div></div></div>
-<div class="card"><h2>Settings for this run</h2>${settingsFields(values, true, lists)}</div>
-<div class="actions"><button name="step" value="check" class="quiet">Check the file</button>
-<button name="step" value="start"${checked ? '' : ' disabled title="Check the file first"'}>Start run</button>
-<span class="muted">${checked ? 'Checked. Starting creates the run; nothing reaches Google Ads until the upload step.' : 'Check the file first; then "Start run" becomes available.'}</span></div></form>
+      `${head(`New run for ${domainName}`, "Upload the articles, set this run's options, check the file, then start.")}${note ? `<div class="note">${esc(note)}</div>` : ''}${problemsBox(problems)}
+<form method="post" action="/runs/new" id="run" style="display:contents"><input type="hidden" name="domain_id" value="${domainId}">
+<div class="bento">${summary}
+${tile(
+  `<h2>Articles file</h2><div class="row" style="gap:14px;align-items:flex-start"><span class="iconbox soft">${icon('up', 20)}</span><div style="flex:1;min-width:200px"><label for="file">CSV file</label><input type="file" id="file" accept=".csv,text/csv"><p class="hint">Columns: URL, Title, Keyword. Several keywords for one URL: in the Keyword cell, separated by commas.</p></div></div>
+<div style="margin-top:14px"><label for="csv">Rows</label><textarea id="csv" name="csv" placeholder="Choose a file above, or paste the CSV here (first line: URL,Title,Keyword)">${esc(values.csv ?? '')}</textarea></div>`,
+  's8',
+)}
+${tile(`<h2>Run</h2><div class="kv" style="border-top:0;padding-top:0"><span>Domain</span><span>${esc(domainName)}</span></div><div style="margin-top:12px"><label for="name">Run name</label><input type="text" id="name" name="name" value="${esc(values.name ?? '')}" required><p class="hint">For your own reference, e.g. "Kitchen batch 2".</p></div>`, 's4')}
+${settingsFields(values, true, lists)}
+${tile(
+  `<div class="row between"><div style="min-width:0;flex:1"><div class="lbl">${checked ? 'Ready to start' : 'Before you start'}</div><div class="title2" style="font-size:18px">${checked ? 'Checked. Starting creates the run; nothing reaches Google Ads until the upload step.' : 'Check the file first; then "Start run" becomes available.'}</div></div>
+<div class="row"><button name="step" value="check" class="white">${icon('check')}Check the file</button><button name="step" value="start" class="white"${checked ? '' : ' disabled title="Check the file first"'}>${icon('play', 14)}Start run</button></div></div>`,
+  'accent',
+)}</div></form>
 <script>
 document.getElementById('file').addEventListener('change', function () {
   var f = this.files[0]; if (!f) return;
@@ -388,132 +547,360 @@ document.getElementById('run').addEventListener('input', function () {
     );
   }
 
-  async function runPage(run: RunRow, message: string): Promise<string> {
+  // ---------- one run ----------
+  interface RunView {
+    tab: string;
+    state: string;
+    search: string;
+    pageNumber: number;
+    open: string;
+    message: string;
+  }
+
+  const STEPS = ['Import', 'Themes', 'Grouping', 'Ad copy', 'Approve', 'Preflight', 'Upload', 'Enable'];
+
+  // Which step the run is on (index into STEPS; STEPS.length when everything is done), from what is recorded.
+  function stepOf(run: RunRow, state: Record<string, string>, counts: Record<string, number>, campaigns: CampaignRow[]): number {
+    const uploaded = campaigns.filter((c) => c.status === 'uploaded');
+    const done = [
+      true,
+      Boolean(state.themes),
+      state.grouped === '1',
+      counts.articles > 0 && counts.copy_done + counts.copy_failed >= counts.articles,
+      !run.settings.review || state.approved === '1',
+      state.preflight === 'passed',
+      campaigns.length > 0 && !campaigns.some((c) => c.status === 'pending'),
+      uploaded.length > 0 && uploaded.every((c) => c.enabled_at),
+    ];
+    const first = done.indexOf(false);
+    return first === -1 ? STEPS.length : first;
+  }
+
+  const stateOf = (c: CampaignRow): { key: string; label: string; tone: '' | 'ok' | 'warn' | 'bad' } =>
+    c.status === 'uploaded' ? (c.enabled_at ? { key: 'enabled', label: 'Enabled', tone: 'ok' } : { key: 'paused', label: 'Paused', tone: '' }) : c.status === 'failed' ? { key: 'failed', label: 'Not created', tone: 'bad' } : { key: 'waiting', label: 'Waiting', tone: 'warn' };
+
+  function campaignTable(run: RunRow, rows: CampaignRow[], adsOf: Map<string, number>, back: string, locked: boolean): string {
+    const act = (action: string, name: string, label: string) =>
+      `<form class="inline" method="post" action="/runs/${run.id}/action"><input type="hidden" name="action" value="${action}"><input type="hidden" name="name" value="${esc(name)}"><input type="hidden" name="back" value="${esc(back)}"><button class="mini">${label}</button></form>`;
+    const body = rows
+      .map((c) => {
+        const state = stateOf(c);
+        const pending = c.requested ? `<span class="muted small">${c.requested === 'pause' ? 'Pausing…' : 'Enabling…'}</span>` : '';
+        const button = locked || c.status !== 'uploaded' ? '' : c.requested ? pending : c.enabled_at ? act('pause_campaign', c.name, 'Pause') : act('enable_campaign', c.name, 'Enable');
+        return `<tr><td><span style="font-weight:500">${esc(c.name)}</span> ${c.wave === 'pilot' ? pill('pilot') : ''}${c.error ? `<div class="small" style="color:var(--bad);margin-top:2px">${esc(c.error)}</div>` : ''}</td>
+<td>${dot(state.label, state.tone)}</td><td class="num">${adsOf.get(c.name) ?? 0}</td><td class="muted small">${esc(c.serving_status ?? '')}${c.campaign_id ? `<div>ID <span class="num">${esc(c.campaign_id)}</span></div>` : ''}</td><td><div class="row end">${button}</div></td></tr>`;
+      })
+      .join('');
+    return `<div class="scroll"><table><thead><tr><th>Campaign</th><th>State</th><th class="num">Ads</th><th>Google</th><th></th></tr></thead><tbody>${body}</tbody></table></div>`;
+  }
+
+  // One campaign with its ad groups, keywords and ads.
+  async function campaignStructure(db: RunDb, c: CampaignRow): Promise<string> {
+    const articles = await db.articlesOf(c.name);
+    const groups = [...new Set(articles.map((a) => a.ad_group))];
+    return groups
+      .map((g) => {
+        const inGroup = articles.filter((a) => a.ad_group === g);
+        const keywords = [...new Set(inGroup.flatMap((a) => a.keywords.map((k) => k.toLowerCase())))];
+        return `<div class="adgroup"><b>Ad group: ${esc(g)}</b> <span class="muted">· ${keywords.length} keywords</span><div class="kws">${keywords.map((k) => pill(k, 'n')).join('')}</div>
+<div class="adgrid">${inGroup
+          .map((a) => {
+            const heads = a.headlines ?? [];
+            const descs = a.descriptions ?? [];
+            const copy =
+              a.copy_status === 'done'
+                ? `<div class="heads">${heads.slice(0, 4).map((h) => `<span>${esc(h)}</span>`).join('')}</div><div class="muted small" style="margin-top:10px">${esc(descs[0] ?? '')}</div>
+<details><summary>All ${heads.length} headlines and ${descs.length} descriptions</summary><div class="small" style="margin-top:8px"><b>Headlines:</b> ${esc(heads.join(' | '))}</div><div class="small" style="margin-top:6px"><b>Descriptions:</b> ${esc(descs.join(' | '))}</div></details>`
+                : a.copy_status === 'failed'
+                  ? `<div style="margin-top:10px"><span class="pill bad wrap">${esc(`no ad copy: ${a.copy_error ?? 'failed'}`.slice(0, 160))}</span></div>`
+                  : `<div style="margin-top:10px">${pill('ad copy not written yet', 'n')}</div>`;
+            return `<div class="adcard"><div style="font-weight:600">${esc(a.title)}</div><a class="small" href="${esc(a.url)}" rel="noreferrer noopener" target="_blank">${esc(a.url)}</a>${copy}</div>`;
+          })
+          .join('')}</div></div>`;
+      })
+      .join('');
+  }
+
+  // The list of campaigns (a page of them), one open with its full structure. `base` is the URL without `c` and `page`.
+  async function structureList(db: RunDb, campaigns: CampaignRow[], view: RunView, base: string): Promise<string> {
+    if (campaigns.length === 0) return tile(`<p class="muted" style="margin:0">${view.search ? 'No campaign matches.' : 'Not grouped yet. The structure appears here once grouping is done.'}</p>`);
+    const pages = Math.max(1, Math.ceil(campaigns.length / REVIEW_PAGE_SIZE));
+    const current = Math.min(view.pageNumber, pages);
+    const shown = campaigns.slice((current - 1) * REVIEW_PAGE_SIZE, current * REVIEW_PAGE_SIZE);
+    const open = shown.find((c) => String(c.position) === view.open) ?? shown[0];
+    const adsOf = new Map((await db.allCampaignSizes()).map((r) => [r.campaign, r]));
+    const sep = base.includes('?') ? '&' : '?';
+    const tiles: string[] = [];
+    for (const c of shown) {
+      const size = adsOf.get(c.name) ?? { ad_groups: 0, ads: 0 };
+      const header = `<div class="row between"><h2 style="margin:0">${esc(c.name)} ${c.wave === 'pilot' ? pill('pilot') : ''}</h2><span class="muted">${size.ad_groups} ad groups · ${size.ads} ads${c === open ? '' : ` · <a href="${base}${sep}page=${current}&c=${c.position}#c${c.position}">Open</a>`}</span></div>`;
+      tiles.push(`<section class="tile${c === open ? '' : ' tight'}" id="c${c.position}">${header}${c === open ? await campaignStructure(db, c) : ''}</section>`);
+    }
+    const pager = pages > 1 ? `<div class="row between muted"><span>Page ${current} of ${pages} · ${campaigns.length.toLocaleString('en-US')} campaigns</span><span>${current > 1 ? `<a href="${base}${sep}page=${current - 1}">Previous</a>` : ''}${current > 1 && current < pages ? ' · ' : ''}${current < pages ? `<a href="${base}${sep}page=${current + 1}">Next</a>` : ''}</span></div>` : '';
+    return `${tiles.join('')}${pager}`;
+  }
+
+  async function runPage(run: RunRow, view: RunView): Promise<string> {
     const db = app.forRun(run.id);
     const [state, counts, campaigns, domain] = [await db.state(), await db.counts(), await db.campaigns(), await app.domain(run.domain_id)];
     const s = run.settings;
     const lists = await loadLists(app);
     const dailyOn = state.daily_sync !== 'off';
-    const stat = (value: number | string, label: string) => `<div class="stat"><b>${typeof value === 'number' ? value.toLocaleString('en-US') : esc(value)}</b><span>${label}</span></div>`;
-    const button = (action: string, label: string, quiet = false) =>
-      `<form class="inline" method="post" action="/runs/${run.id}/action"><input type="hidden" name="action" value="${action}"><button${quiet ? ' class="quiet"' : ''}>${label}</button></form>`;
+    const deleting = state.delete_requested === 'record' || state.delete_requested === 'remove';
+    const stopped = state.stopped === '1';
+    const tab = ['campaigns', 'copy', 'settings'].includes(view.tab) ? view.tab : 'overview';
+    const here = (params: Record<string, string>) => {
+      const p = new URLSearchParams({ ...(tab !== 'overview' ? { tab } : {}), ...params });
+      for (const [k, v] of [...p]) if (!v) p.delete(k);
+      const text = p.toString();
+      return text ? `?${text}` : '';
+    };
+    const back = here({ state: view.state, q: view.search, page: view.pageNumber > 1 ? String(view.pageNumber) : '' }) || '?';
+    const button = (action: string, label: string, cls = '') =>
+      `<form class="inline" method="post" action="/runs/${run.id}/action"><input type="hidden" name="action" value="${action}"><input type="hidden" name="back" value="${esc(back)}"><button class="${cls}">${label}</button></form>`;
     const cleared = !s.review || state.approved === '1';
     const waveReady = (wave: string) => campaigns.some((c) => c.wave === wave && c.status === 'uploaded' && !c.enabled_at);
     const uploadedAny = campaigns.some((c) => c.status === 'uploaded');
-    const buttons: string[] = [];
-    if (run.waiting === 'themes') buttons.push(`<a class="btn" href="/runs/${run.id}/review">Confirm the themes</a>`);
-    if (run.waiting === 'approve') buttons.push(`<a class="btn" href="/runs/${run.id}/review">Review and approve</a>`);
-    if (state.preflight === 'failed') buttons.push(button('retry_preflight', 'Try the preflight again'));
-    if (waveReady('pilot') && state.enable_pilot !== 'requested') buttons.push(button('enable_pilot', 'Enable pilot'));
-    if (s.pilot > 0 && cleared && state.grouped === '1' && state.upload_rest !== '1' && campaigns.some((c) => c.wave === 'rest' && c.status === 'pending')) buttons.push(button('upload_rest', 'Upload rest'));
-    if (waveReady('rest') && state.enable_rest !== 'requested') buttons.push(button('enable_rest', s.pilot > 0 ? 'Enable rest' : 'Enable campaigns'));
-    if (uploadedAny) buttons.push(button('refresh', 'Refresh now', true));
-    buttons.push(button('toggle_daily_sync', dailyOn ? 'Turn daily sync off' : 'Turn daily sync on', true));
-    if (state.grouped === '1' && !run.waiting) buttons.push(`<a class="btn quiet" href="/runs/${run.id}/review">See structure and copy</a>`);
-    buttons.push(`<a class="btn quiet" href="/runs/${run.id}/report.csv">Download report (CSV)</a>`);
+    const enabledCount = campaigns.filter((c) => c.status === 'uploaded' && c.enabled_at && !c.requested).length;
+    const retry = await db.retryable();
+    const retryCount = retry.campaigns + retry.ads + retry.copy;
 
+    // The main button(s): what the run needs from the user now.
+    const next: string[] = [];
+    let nextTitle = '';
+    if (deleting) nextTitle = 'This run is being deleted';
+    else if (stopped) {
+      nextTitle = 'The run is stopped';
+      next.push(button('resume', `${icon('play', 14)}Resume`, 'white'));
+    } else if (run.waiting === 'themes') {
+      nextTitle = 'Confirm the themes';
+      next.push(`<a class="btn white" href="/runs/${run.id}/review">${icon('arrow', 14)}Confirm the themes</a>`);
+    } else if (run.waiting === 'approve') {
+      nextTitle = 'Review the campaigns and approve';
+      next.push(`<a class="btn white" href="/runs/${run.id}/review">${icon('arrow', 14)}Review and approve</a>`);
+    } else if (state.preflight === 'failed') {
+      nextTitle = 'The preflight failed';
+      next.push(button('retry_preflight', `${icon('retry')}Try the preflight again`, 'white'));
+    } else {
+      if (waveReady('pilot') && state.enable_pilot !== 'requested') next.push(button('enable_pilot', `${icon('play', 14)}Enable pilot`, 'white'));
+      if (s.pilot > 0 && cleared && state.grouped === '1' && state.upload_rest !== '1' && campaigns.some((c) => c.wave === 'rest' && c.status === 'pending')) next.push(button('upload_rest', `${icon('up')}Upload rest`, 'white'));
+      if (waveReady('rest') && state.enable_rest !== 'requested') next.push(button('enable_rest', `${icon('play', 14)}${s.pilot > 0 ? 'Enable rest' : 'Enable campaigns'}`, 'white'));
+      nextTitle = next.length > 0 ? 'Ready for you' : runIsWorking(run.status, run.waiting) ? 'Nothing needed from you right now' : 'Nothing more to do';
+    }
+
+    // The "More" menu.
+    const item = (action: string, iconName: Parameters<typeof icon>[0], label: string, hint: string, red = false) =>
+      `<form method="post" action="/runs/${run.id}/action"><input type="hidden" name="action" value="${action}"><input type="hidden" name="back" value="${esc(back)}"><button${red ? ' class="red"' : ''}>${icon(iconName, 18)}<span><b>${label}</b><small>${hint}</small></span></button></form>`;
+    const linkItem = (href: string, iconName: Parameters<typeof icon>[0], label: string, hint: string, red = false) => `<a class="item${red ? ' red' : ''}" href="${href}">${icon(iconName, 18)}<span><b>${label}</b><small>${hint}</small></span></a>`;
+    const canDelete = deletable(run, state);
+    const menu = deleting
+      ? ''
+      : `<details class="menu"><summary class="btn quiet" aria-label="More actions">More ${icon('more')}</summary><div class="pop">
+${enabledCount > 0 ? item('pause_all', 'pause', 'Pause campaigns', `Pauses the ${plural(enabledCount, 'enabled campaign')} in Google Ads`) : ''}
+${retryCount > 0 && !stopped ? item('retry_failed', 'retry', 'Retry failed', [retry.campaigns ? `${plural(retry.campaigns, 'campaign')} not created` : '', retry.ads ? `${plural(retry.ads, 'ad')} refused` : '', retry.copy ? `${plural(retry.copy, 'article')} with no ad copy` : ''].filter(Boolean).join(', ')) : ''}
+${uploadedAny ? item('refresh', 'refresh', 'Refresh from Google', "Fetch Google's review results now") : ''}
+${linkItem(`/runs/${run.id}/report.csv`, 'down', 'Download report', 'CSV with every article and ad')}
+<hr>${linkItem(`/runs/new?from=${run.id}`, 'copy', 'Duplicate run', 'New run with the same settings')}<hr>
+${stopped ? item('resume', 'play', 'Resume run', 'Carry on where it stopped') : item('stop', 'stop', 'Stop run', 'No more ad copy or uploads; what exists stays', true)}
+${canDelete ? linkItem(`/runs/${run.id}/delete`, 'trash', 'Delete run', 'Choose what happens to its campaigns', true) : '<div class="off">Delete run: available once the run is stopped or its uploads are over.</div>'}
+</div></details>`;
+
+    const tabs = `<div class="tabs"><a href="/runs/${run.id}" class="${tab === 'overview' ? 'on' : ''}">Overview</a><a href="/runs/${run.id}?tab=campaigns" class="${tab === 'campaigns' ? 'on' : ''}">Campaigns ${campaigns.length}</a><a href="/runs/${run.id}?tab=copy" class="${tab === 'copy' ? 'on' : ''}">Ad copy</a><a href="/runs/${run.id}?tab=settings" class="${tab === 'settings' ? 'on' : ''}">Settings</a></div>`;
     const adsOf = await db.adsPerCampaign();
-    const campaignRows = campaigns
-      .slice(0, 1000)
-      .map(
-        (c) =>
-          `<tr><td>${esc(c.name)}</td><td>${c.wave === 'pilot' ? chip('pilot') : ''}</td><td>${
-            c.status === 'uploaded' ? chip(c.enabled_at ? 'enabled' : 'paused', c.enabled_at ? 'ok' : '') : c.status === 'failed' ? chip('not created', 'bad') : chip('waiting')
-          }</td><td class="num">${adsOf.get(c.name) ?? 0}</td><td>${esc(c.campaign_id ?? '')}</td><td>${esc(c.serving_status ?? '')}</td><td>${esc(c.error ?? '')}</td></tr>`,
-      )
-      .join('');
-    const setting = (label: string, value: string) => `<tr><td class="muted">${label}</td><td>${esc(value)}</td></tr>`;
+    let content = '';
+
+    if (tab === 'overview') {
+      const step = stepOf(run, state, counts, campaigns);
+      const progress = progressOf({ articles: counts.articles, copy_done: counts.copy_done, campaigns: counts.campaigns, uploaded: counts.campaigns_uploaded });
+      const used = await app.opsLast24h();
+      const cap = await dailyCap(app);
+      const steps = STEPS.map((label, i) => `<span class="${i < step ? 'done' : i === step ? 'now' : ''}"><b>${i < step ? icon('check', 11) : i + 1}</b>${label}</span>`).join('');
+      const numbers = uploadedAny
+        ? `${tile(big(counts.ads_uploaded, 'Ads created'), 's3')}${tile(big(counts.ads_rejected + counts.ads_no_copy, 'Ads not created', counts.ads_rejected + counts.ads_no_copy > 0 ? 'bad' : ''), 's3')}${tile(big(counts.approved, 'Ads approved', counts.approved > 0 ? 'ok' : ''), 's3')}${tile(big(counts.disapproved, 'Ads disapproved', counts.disapproved > 0 ? 'warn' : ''), 's3')}`
+        : `${tile(big(counts.articles, 'Articles'), 's3')}${tile(big(counts.copy_done, 'With ad copy'), 's3')}${tile(big(counts.campaigns, 'Campaigns planned'), 's3')}${tile(big(counts.skipped, "Rows that can't become an ad", counts.skipped > 0 ? 'warn' : ''), 's3')}`;
+      const all = [
+        ['Articles', counts.articles],
+        ["Rows that can't become an ad", counts.skipped],
+        ['With ad copy', counts.copy_done],
+        ['Campaigns planned', counts.campaigns],
+        ['Campaigns created', counts.campaigns_uploaded],
+        ['Campaigns enabled', counts.campaigns_enabled],
+        ['Ads created', counts.ads_uploaded],
+        ['Ads not created', counts.ads_rejected + counts.ads_no_copy],
+        ['Ads approved', counts.approved],
+        ['Ads disapproved', counts.disapproved],
+      ] as [string, number][];
+      content = `<div class="bento">
+${tile(
+  `<div class="row" style="gap:24px">${ring(progress.percent)}<div style="min-width:0;flex:1"><div class="lbl">${step >= STEPS.length ? 'All steps done' : `Step ${step + 1} of ${STEPS.length}: ${STEPS[step]}`}</div><div style="margin-top:6px">${statusChip(run.status, run.waiting)}</div>${run.status.length > 90 ? `<p class="small muted" style="margin:8px 0 0">${esc(run.status)}</p>` : ''}<div class="muted" style="margin-top:8px">${esc(progress.text)}</div></div></div>
+<div class="steps" style="margin-top:18px">${steps}</div>`,
+  's7',
+)}
+${tile(`<div class="stack"><div><div class="lbl">Next step</div><div class="title2">${esc(nextTitle)}</div></div><div class="row">${next.join('')}</div></div>`, next.length > 0 || stopped ? 's5 accent' : 's5')}
+${numbers}
+${tile(`<details><summary style="cursor:pointer;color:var(--accent);font-weight:600">Show all numbers</summary><div style="margin-top:8px">${all.map(([label, n]) => kv(label, n.toLocaleString('en-US'))).join('')}</div></details>`, 'tight')}
+${tile(
+  `<div class="row between"><h2 style="margin:0">Google Ads operations, last 24 hours</h2><span class="num" style="font-weight:600">${used.toLocaleString('en-US')} of ${cap.toLocaleString('en-US')}</span></div>
+<div class="bar" role="img" aria-label="${Math.round((100 * used) / cap)} percent of the daily cap used" style="margin-top:14px"><i style="width:${Math.min(100, (100 * used) / cap)}%"></i></div>
+<p class="muted small" style="margin:10px 0 0">Counted across every run. When the cap is reached, uploads wait and carry on later.</p>`,
+  state.preflight_notes ? 's7' : '',
+)}
+${state.preflight_notes ? tile(`<h2 style="margin-bottom:8px">Preflight ${esc(state.preflight ?? '')}</h2><p class="muted small" style="margin:0">${esc(state.preflight_notes)}</p>`, 's5') : ''}
+${tile(
+  campaigns.length === 0
+    ? '<h2>Campaigns</h2><p class="muted" style="margin:0">Not grouped yet.</p>'
+    : `<div class="row between" style="margin-bottom:6px"><h2 style="margin:0">Campaigns</h2><a href="/runs/${run.id}?tab=campaigns" class="row" style="font-weight:600;gap:6px">All ${campaigns.length} ${icon('arrow', 14)}</a></div>${campaignTable(run, campaigns.slice(0, 5), adsOf, back, deleting)}`,
+  'tight',
+)}</div>`;
+    } else if (tab === 'campaigns') {
+      const count = (key: string) => campaigns.filter((c) => stateOf(c).key === key).length;
+      const filter = ['enabled', 'paused', 'failed', 'waiting'].includes(view.state) ? view.state : '';
+      const needle = view.search.toLowerCase();
+      const matching = campaigns.filter((c) => (!filter || stateOf(c).key === filter) && (!needle || c.name.toLowerCase().includes(needle) || (c.campaign_id ?? '').includes(needle)));
+      const pages = Math.max(1, Math.ceil(matching.length / CAMPAIGNS_PAGE_SIZE));
+      const current = Math.min(view.pageNumber, pages);
+      const shown = matching.slice((current - 1) * CAMPAIGNS_PAGE_SIZE, current * CAMPAIGNS_PAGE_SIZE);
+      const chipLink = (key: string, label: string) => `<a href="/runs/${run.id}${here({ state: key, q: view.search })}" class="${filter === key ? 'on' : ''}">${label}</a>`;
+      content = `<div class="bento">
+${tile(big(count('enabled'), 'Enabled', count('enabled') > 0 ? 'ok' : ''), 's3')}${tile(big(count('paused'), 'Paused'), 's3')}${tile(big(count('failed'), 'Not created', count('failed') > 0 ? 'bad' : ''), 's3')}${tile(big(count('waiting'), 'Waiting to upload'), 's3')}
+${tile(
+  campaigns.length === 0
+    ? '<p class="muted" style="margin:0">Not grouped yet.</p>'
+    : `<div class="row between" style="margin-bottom:8px"><div class="tabs">${chipLink('', 'All')}${chipLink('enabled', 'Enabled')}${chipLink('paused', 'Paused')}${chipLink('failed', 'Not created')}${chipLink('waiting', 'Waiting')}</div>
+<div class="row"><form method="get" action="/runs/${run.id}" class="row"><input type="hidden" name="tab" value="campaigns">${filter ? `<input type="hidden" name="state" value="${filter}">` : ''}${searchBox('q', view.search, 'Search campaigns')}</form>
+${enabledCount > 0 && !deleting ? button('pause_all', `${icon('pause', 14)}Pause all enabled`, 'mini') : ''}${retryCount > 0 && !stopped && !deleting ? button('retry_failed', `${icon('retry', 14)}Retry failed (${retryCount})`, 'mini') : ''}</div></div>
+${shown.length === 0 ? '<p class="muted" style="margin:12px 14px">No campaign matches.</p>' : campaignTable(run, shown, adsOf, back, deleting)}
+<div class="pager"><span>Showing ${shown.length} of ${matching.length.toLocaleString('en-US')}${matching.length !== campaigns.length ? ` (of ${campaigns.length.toLocaleString('en-US')} in the run)` : ''}</span><span>${current > 1 ? `<a href="/runs/${run.id}${here({ state: filter, q: view.search, page: String(current - 1) })}">Previous</a>` : ''}${current > 1 && current < pages ? ' · ' : ''}${current < pages ? `<a href="/runs/${run.id}${here({ state: filter, q: view.search, page: String(current + 1) })}">Next</a>` : ''}</span></div>`,
+  'tight',
+)}</div>`;
+    } else if (tab === 'copy') {
+      const list = state.grouped === '1' ? (view.search ? await db.campaignsMatching(view.search) : campaigns) : [];
+      content = `<div class="row between"><form method="get" action="/runs/${run.id}" class="row"><input type="hidden" name="tab" value="copy">${searchBox('q', view.search, 'Search campaigns, titles, keywords', true)}</form><span class="muted">Read-only</span></div>
+<div class="bento">${await structureList(db, list, view, `/runs/${run.id}${here({ q: view.search })}`)}</div>`;
+    } else {
+      const group = (title: string, rows: [string, string][], span: string) => tile(`<h2 style="margin-bottom:6px">${title}</h2>${rows.map(([k, v]) => kv(k, v)).join('')}`, span);
+      content = `<div class="bento">
+${group('Account and naming', [['Ad account', s.account], ['Labels', s.labels.join(', ')], ['Campaign name pattern', s.namePattern], ['Numbering', s.numbering]], 's6')}
+${group('Bidding and budget', [['Bidding', `Maximize Clicks, max CPC ₹${s.maxCpc}`], ['Daily budget per campaign', `₹${s.budget}`]], 's6')}
+${group('Targeting', [['Countries (presence)', namesOf(lists?.countries, s.countries, 'Worldwide (no location targeting)')], ['Languages', namesOf(lists?.languages, s.languages)], ['Match type', s.matchType]], 's4')}
+${group('Structure', [['Ads per ad group', String(s.adsPerAdGroup)], ['Ad groups per campaign', String(s.adGroupsPerCampaign)], ['Pilot', s.pilot > 0 ? `${s.pilot} campaigns` : 'none']], 's4')}
+${group('Copy and review', [['Model', s.model], ['Copy instructions', s.copyRules || 'default rules'], ['Review before publishing', s.review ? 'yes' : 'no']], 's4')}
+${tile(
+  `<div class="row between"><div style="min-width:0;flex:1"><h2 style="margin:0">Daily sync</h2><p class="muted small" style="margin:4px 0 0">Daily sync of Google's review results: <b>${dailyOn ? 'on' : 'off'}</b>${dailyOn ? ` (once a day, for ${DAILY_SYNC_DAYS} days after the last upload)` : ''}. "Refresh now" works either way.${state.last_sync ? ` Last fetched ${fmtDate(state.last_sync)}.` : ''}</p></div>
+<div class="row">${uploadedAny && !deleting ? button('refresh', `${icon('refresh')}Refresh now`, 'quiet') : ''}${deleting ? '' : button('toggle_daily_sync', dailyOn ? 'Turn daily sync off' : 'Turn daily sync on', 'quiet')}</div></div>`,
+  's8',
+)}
+${tile(`<h2 style="margin:0">Use these settings again</h2><p class="muted small" style="margin:4px 0 12px">Opens New run with everything above filled in.</p><a class="btn quiet" href="/runs/new?from=${run.id}">${icon('copy')}Duplicate run</a>`, 's4')}
+${tile('<p class="muted small" style="margin:0">Settings are fixed once a run starts. To change them, duplicate the run.</p>', 'tight')}</div>`;
+    }
+
     return page(
       run.name,
       'runs',
-      `<h1>${esc(run.name)}</h1><p class="sub">${esc(domain?.name ?? '')} · account ${esc(s.account)} · created ${fmtDate(run.created_at)}</p>
-${message ? `<div class="note ok">${esc(message)}</div>` : ''}
-<div class="card"><h2>Status</h2><p>${statusChip(run.status, run.waiting)}</p>${run.status.length > 90 ? `<p>${esc(run.status)}</p>` : ''}
-<div class="actions">${buttons.join('')}</div>
-${state.preflight_notes ? `<p class="hint" style="margin-top:12px"><b>Preflight ${esc(state.preflight ?? '')}:</b> ${esc(state.preflight_notes)}</p>` : ''}
-<p class="hint">Daily sync of Google's review results: <b>${dailyOn ? 'on' : 'off'}</b>${dailyOn ? ` (once a day, for ${DAILY_SYNC_DAYS} days after the last upload)` : ''}. "Refresh now" works either way.${state.last_sync ? ` Last fetched ${fmtDate(state.last_sync)}.` : ''}</p>
-<p class="hint" id="auto-update" data-working="${runIsWorking(run.status, run.waiting) ? '1' : '0'}">This page updates by itself every ${RUN_PAGE_REFRESH_SECONDS} seconds while work is in progress, at most ${RUN_PAGE_REFRESH_MAX_REQUESTS} times (${RUN_PAGE_REFRESH_MAX_MINUTES} minutes). After that you have to reload the page yourself. The worker acts about once a minute.</p></div>
-${RUN_PAGE_REFRESH_SCRIPT}
-<div class="grid" style="margin-bottom:18px">
-${stat(counts.articles, 'articles')}${stat(counts.skipped, "rows that can't become an ad")}${stat(counts.copy_done, 'with ad copy')}${stat(counts.campaigns, 'campaigns planned')}
-${stat(counts.campaigns_uploaded, 'campaigns created')}${stat(counts.campaigns_enabled, 'campaigns enabled')}${stat(counts.ads_uploaded, 'ads created')}
-${stat(counts.ads_rejected + counts.ads_no_copy, 'ads not created')}${stat(counts.approved, 'ads approved')}${stat(counts.disapproved, 'ads disapproved')}</div>
-<div class="card"><h2>Campaigns</h2>${
-        campaigns.length === 0
-          ? '<p class="muted">Not grouped yet.</p>'
-          : `<table><tr><th>Campaign</th><th></th><th>State</th><th class="num">Ads</th><th>Google ID</th><th>Google status</th><th>Error</th></tr>${campaignRows}</table>${campaigns.length > 1000 ? '<p class="hint">The first 1,000 are shown. The report has everything.</p>' : ''}`
-      }</div>
-<div class="card"><h2>Settings of this run</h2><table>
-${setting('Labels', s.labels.join(', '))}${setting('Campaign name pattern', s.namePattern)}${setting('Numbering', s.numbering)}
-${setting('Bidding', `Maximize Clicks, max CPC ₹${s.maxCpc}`)}${setting('Daily budget per campaign', `₹${s.budget}`)}
-${setting('Countries (presence)', namesOf(lists?.countries, s.countries, 'Worldwide (no location targeting)'))}${setting('Languages', namesOf(lists?.languages, s.languages))}${setting('Match type', s.matchType)}
-${setting('Structure', `${s.adsPerAdGroup} ads per ad group, ${s.adGroupsPerCampaign} ad groups per campaign`)}${setting('Pilot', s.pilot > 0 ? `${s.pilot} campaigns` : 'none')}
-${setting('Review before publishing', s.review ? 'yes' : 'no')}${setting('Model', s.model)}${setting('Copy instructions', s.copyRules || 'default rules')}
-</table></div>`,
+      `${head(run.name, `${esc(domain?.name ?? '')} · account ${esc(s.account)} · created ${fmtDate(run.created_at)}`, menu)}
+${view.message ? `<div class="note ok">${esc(view.message)}</div>` : ''}
+${deleting ? `<div class="note warn">This run is being deleted${state.delete_requested === 'remove' ? ', and its campaigns are being removed from Google Ads' : ''}. It disappears from the list within a minute.</div>` : ''}
+${tabs}
+${content}
+<p class="hint" id="auto-update" data-working="${runIsWorking(run.status, run.waiting) ? '1' : '0'}">This page updates by itself every ${RUN_PAGE_REFRESH_SECONDS} seconds while work is in progress, at most ${RUN_PAGE_REFRESH_MAX_REQUESTS} times (${RUN_PAGE_REFRESH_MAX_MINUTES} minutes). After that you have to reload the page yourself. The worker acts about once a minute.</p>
+${RUN_PAGE_REFRESH_SCRIPT}`,
     );
   }
 
-  async function reviewPage(run: RunRow, pageNumber: number): Promise<string> {
+  async function deletePage(run: RunRow, problem: string): Promise<string> {
     const db = app.forRun(run.id);
     const state = await db.state();
-    const back = `<p><a href="/runs/${run.id}">← Back to the run</a></p>`;
+    const campaigns = (await db.campaigns()).filter((c) => c.campaign_id);
+    const ads = (await db.counts()).ads_uploaded;
+    const back = `<a class="btn quiet" href="/runs/${run.id}">Cancel</a>`;
+    if (!deletable(run, state)) {
+      return page('Delete run', 'runs', tile(`<div class="row" style="gap:12px"><span class="iconbox">${icon('trash', 18)}</span><h1 style="font-size:19px">This run cannot be deleted yet</h1></div><p class="muted" style="margin:0">"${esc(run.name)}" is still working. Stop it first (More, then Stop run), then delete it.</p><div class="row end">${back}</div>`, 'dialog'));
+    }
+    const inAds = campaigns.length > 0;
+    return page(
+      'Delete run',
+      'runs',
+      `<form method="post" action="/runs/${run.id}/action" style="display:contents"><input type="hidden" name="action" value="delete">
+${tile(
+  `<div class="row" style="gap:12px"><span class="iconbox">${icon('trash', 18)}</span><h1 style="font-size:19px">Delete "${esc(run.name)}"?</h1></div>
+${problem ? `<div class="note bad">${esc(problem)}</div>` : ''}
+<p class="muted" style="margin:0">${inAds ? `This run has ${plural(campaigns.length, 'campaign')} and ${plural(ads, 'ad')} in Google Ads account ${esc(run.settings.account)}. Choose what happens to them.` : 'This run has nothing in Google Ads. Deleting it removes it from the dashboard.'}</p>
+<label class="choice"><input type="radio" name="scope" value="record" ${inAds ? '' : 'checked '}required style="margin-top:3px"><span><b>Delete the run only</b><small>${inAds ? 'The campaigns stay in Google Ads exactly as they are (enabled ones keep running). The dashboard forgets this run.' : 'The dashboard forgets this run.'}</small></span></label>
+${inAds ? `<label class="choice"><input type="radio" name="scope" value="remove" required style="margin-top:3px"><span><b>Delete the run and remove its campaigns from Google Ads</b><small>${plural(campaigns.length, 'campaign')} and ${campaigns.length === 1 ? 'its budget' : 'their budgets'} are removed from the account. Removed campaigns cannot be restored. Uses about ${(campaigns.length * 2).toLocaleString('en-US')} Google Ads operations.</small></span></label>` : ''}
+<div><label for="confirm">Type the run name to confirm</label><input type="text" id="confirm" name="confirm" placeholder="${esc(run.name)}" autocomplete="off" required></div>
+<div class="row end">${back}<button class="danger">${icon('trash')}Delete run</button></div>`,
+  'dialog',
+)}</form>`,
+    );
+  }
+
+  async function reviewPage(run: RunRow, view: RunView): Promise<string> {
+    const db = app.forRun(run.id);
+    const state = await db.state();
+    const back = `<a href="/runs/${run.id}">← Back to the run</a>`;
     if (run.waiting === 'themes') {
-      const proposed: string[] = JSON.parse(state.themes_proposed ?? '[]');
+      const proposed: string[] = JSON.parse(state.themes_proposed ?? '[]').filter((t: string) => t !== OTHER_THEME);
       const count = (await db.counts()).articles;
       return page(
         'Confirm themes',
         'runs',
-        `${back}<h1>Confirm the themes</h1><p class="sub">${esc(run.name)} · ${count.toLocaleString('en-US')} articles. Each theme becomes one or more campaigns; a campaign never mixes themes.</p>
-<form method="post" action="/runs/${run.id}/action"><input type="hidden" name="action" value="confirm_themes">
-<div class="card"><label for="themes">Themes, one per line</label><textarea id="themes" name="themes" style="min-height:${Math.min(600, 40 + proposed.length * 21)}px">${esc(proposed.filter((t) => t !== OTHER_THEME).join('\n'))}</textarea>
-<p class="hint">Proposed by the model. Edit, add or remove lines. At most 30 characters each. "${OTHER_THEME}" is always added for articles that fit no theme.</p></div>
-<button>Confirm themes and continue</button></form>`,
+        `${back}${head('Confirm the themes', `${esc(run.name)} · ${count.toLocaleString('en-US')} articles`)}
+<form method="post" action="/runs/${run.id}/action" style="display:contents"><input type="hidden" name="action" value="confirm_themes">
+<div class="bento">
+${tile(
+  `<div class="row between" style="margin-bottom:14px"><h2 style="margin:0">Themes proposed by the model <span class="muted" style="font-weight:500" id="theme-count">${proposed.length}</span></h2><button type="button" class="mini" id="theme-add" hidden>${icon('plus', 14)}Add a theme</button></div>
+<div class="themegrid" id="theme-boxes" hidden></div>
+<div id="theme-plain"><label for="themes">Themes, one per line</label><textarea id="themes" name="themes" style="min-height:${Math.min(600, 40 + proposed.length * 21)}px">${esc(proposed.join('\n'))}</textarea></div>
+<p class="hint">Proposed by the model. Edit, add or remove them. At most 30 characters each. "${OTHER_THEME}" is always added for articles that fit no theme.</p>`,
+  's8',
+)}
+<div class="col s4" style="grid-column-end:span 4">
+${tile(`<div class="lbl">Waiting for you</div><div class="title2" style="font-size:20px;margin:4px 0 14px">Each theme becomes one or more campaigns</div><button class="white">${icon('check')}Confirm themes and continue</button>`, 'accent')}
+${tile('<p class="muted small" style="margin:0">A campaign never mixes themes. Nothing has been sent to Google Ads yet.</p>')}
+</div></div></form>
+<script>
+(function () {
+  var area = document.getElementById('themes'), boxes = document.getElementById('theme-boxes'), add = document.getElementById('theme-add'), count = document.getElementById('theme-count');
+  function sync() {
+    var values = Array.prototype.map.call(boxes.querySelectorAll('input'), function (i) { return i.value.trim(); }).filter(Boolean);
+    area.value = values.join('\\n'); count.textContent = values.length;
+  }
+  function box(value) {
+    var wrap = document.createElement('div'); wrap.className = 'themebox';
+    var input = document.createElement('input'); input.type = 'text'; input.value = value; input.maxLength = 60; input.setAttribute('aria-label', 'Theme');
+    var remove = document.createElement('button'); remove.type = 'button'; remove.textContent = '×'; remove.setAttribute('aria-label', 'Remove this theme');
+    remove.addEventListener('click', function () { wrap.remove(); sync(); });
+    input.addEventListener('input', sync);
+    wrap.appendChild(input); wrap.appendChild(remove); boxes.appendChild(wrap);
+    return input;
+  }
+  area.value.split('\\n').map(function (t) { return t.trim(); }).filter(Boolean).forEach(box);
+  add.addEventListener('click', function () { box('').focus(); });
+  document.getElementById('theme-plain').hidden = true; boxes.hidden = false; add.hidden = false;
+  sync();
+})();
+</script>`,
       );
     }
-    if (state.grouped !== '1') return page('Review', 'runs', `${back}<h1>Not grouped yet</h1><p class="sub">The structure appears here once grouping is done.</p>`);
-    const campaigns = await db.campaigns();
-    const pages = Math.max(1, Math.ceil(campaigns.length / REVIEW_PAGE_SIZE));
-    const current = Math.min(pageNumber, pages);
-    const shown = campaigns.slice((current - 1) * REVIEW_PAGE_SIZE, current * REVIEW_PAGE_SIZE);
+    const campaigns = state.grouped === '1' ? (view.search ? await db.campaignsMatching(view.search) : await db.campaigns()) : [];
     const counts = await db.counts();
-    let body = '';
-    for (const c of shown) {
-      const articles = await db.articlesOf(c.name);
-      const groups = [...new Set(articles.map((a) => a.ad_group))];
-      body += `<details${shown.length <= 3 ? ' open' : ''}><summary>${esc(c.name)} ${c.wave === 'pilot' ? chip('pilot') : ''} <span class="muted">· ${groups.length} ad groups · ${articles.length} ads</span></summary>${groups
-        .map((g) => {
-          const inGroup = articles.filter((a) => a.ad_group === g);
-          const keywords = [...new Set(inGroup.flatMap((a) => a.keywords.map((k) => k.toLowerCase())))];
-          return `<div class="adgroup"><b>${esc(g)}</b> <span class="muted">· keywords: ${esc(keywords.join(', '))}</span>${inGroup
-            .map(
-              (a) =>
-                `<div class="ad"><b>${esc(a.title)}</b> · <a href="${esc(a.url)}" rel="noreferrer noopener" target="_blank">${esc(a.url)}</a><br>${
-                  a.copy_status === 'done'
-                    ? `Headlines: ${esc((a.headlines ?? []).join(' | '))}<br>Descriptions: ${esc((a.descriptions ?? []).join(' | '))}`
-                    : a.copy_status === 'failed'
-                      ? chip(`no ad copy: ${a.copy_error ?? 'failed'}`.slice(0, 160), 'bad')
-                      : chip('ad copy not written yet')
-                }</div>`,
-            )
-            .join('')}</div>`;
-        })
-        .join('')}</details>`;
-    }
-    const pager =
-      pages > 1
-        ? `<div class="actions" style="margin-top:12px">${current > 1 ? `<a class="btn quiet" href="?page=${current - 1}">← Previous</a>` : ''}<span class="muted">Page ${current} of ${pages}</span>${current < pages ? `<a class="btn quiet" href="?page=${current + 1}">Next →</a>` : ''}</div>`
-        : '';
-    const approve =
-      run.waiting === 'approve'
-        ? `<div class="card"><h2>Approve</h2><p>Approving starts the upload. Campaigns are created <b>paused</b>${run.settings.pilot > 0 ? `; the pilot (${counts.pilot_campaigns} campaigns) goes first` : ''}.</p>
-${counts.copy_failed > 0 ? `<div class="note warn">${counts.copy_failed} articles have no ad copy after 3 tries. They will not get an ad and will be listed in the report.</div>` : ''}
-<form method="post" action="/runs/${run.id}/action"><input type="hidden" name="action" value="approve"><button>Approve and start the upload</button></form></div>`
-        : '';
+    const sizes = await db.allCampaignSizes();
+    const adGroups = sizes.reduce((n, r) => n + r.ad_groups, 0);
+    const base = `/runs/${run.id}/review${view.search ? `?q=${encodeURIComponent(view.search)}` : ''}`;
     return page(
       'Review',
       'runs',
-      `${back}<h1>Structure and ad copy</h1><p class="sub">${esc(run.name)} · ${counts.campaigns.toLocaleString('en-US')} campaigns · ${counts.articles.toLocaleString('en-US')} ads · read-only</p>
-${approve}<div class="card">${body}${pager}</div>`,
+      `${back}${head('Review and approve', `${esc(run.name)} · ${counts.campaigns.toLocaleString('en-US')} campaigns · ${counts.articles.toLocaleString('en-US')} ads · read-only`)}
+<div class="bento">
+${tile(big(counts.campaigns, 'Campaigns'), 's2')}${tile(big(adGroups, 'Ad groups'), 's2')}${tile(big(counts.copy_done, 'Ads'), 's2')}${tile(big(counts.copy_failed, 'Articles with no ad copy', counts.copy_failed > 0 ? 'bad' : ''), 's2')}
+${tile(
+  `<div class="stack"><div><div class="lbl">Waiting for you</div><div class="title2" style="font-size:18px">Approving starts the upload. Campaigns are created <b>paused</b>${run.settings.pilot > 0 ? `; the pilot (${plural(counts.pilot_campaigns, 'campaign')}) goes first` : ''}.</div>
+${counts.copy_failed > 0 ? `<p class="small" style="margin:8px 0 0">${counts.copy_failed} articles have no ad copy after 3 tries. They will not get an ad and will be listed in the report.</p>` : ''}</div>
+<form method="post" action="/runs/${run.id}/action"><input type="hidden" name="action" value="approve"><button class="white">${icon('check')}Approve and start the upload</button></form></div>`,
+  's4 accent',
+)}
+<div class="row between" style="grid-column:span 12"><form method="get" action="/runs/${run.id}/review" class="row">${searchBox('q', view.search, 'Search campaigns, titles, keywords', true)}</form><span class="muted">Structure and ad copy</span></div>
+${await structureList(db, campaigns, view, base)}</div>`,
     );
   }
 
@@ -523,7 +910,7 @@ ${approve}<div class="card">${body}${pager}</div>`,
       if (status === 500) log(`web error: ${(error as Error).stack ?? error}`);
       if (res.headersSent) return res.end();
       res.writeHead(status, { 'content-type': 'text/html; charset=utf-8' });
-      res.end(page('Error', '', `<div class="card"><h1>${status === 500 ? 'Something went wrong' : esc((error as Error).message)}</h1><p class="sub">${status === 500 ? 'The error is in the service logs.' : ''}</p><a href="/">Back to the runs</a></div>`, false));
+      res.end(page('Error', '', `<div class="login">${tile(`<div>${brand()}</div><h1 style="font-size:22px">${status === 500 ? 'Something went wrong' : esc((error as Error).message)}</h1><p class="muted" style="margin:0">${status === 500 ? 'The error is in the service logs.' : ''}</p><div><a class="btn quiet" href="/">Back to the runs</a></div>`, 'dialog')}</div>`, false));
     });
   });
 }

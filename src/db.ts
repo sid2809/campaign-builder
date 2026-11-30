@@ -250,6 +250,16 @@ export class AppDb {
     return (await this.pool.query('SELECT * FROM runs WHERE id = $1', [id])).rows[0];
   }
 
+  // Numbers for the runs list: one line per run.
+  async runStats(): Promise<Map<number, { articles: number; copy_done: number; campaigns: number; uploaded: number; enabled: number }>> {
+    const stats = new Map<number, { articles: number; copy_done: number; campaigns: number; uploaded: number; enabled: number }>();
+    const a = await this.pool.query("SELECT run_id, COUNT(*)::int AS articles, COUNT(*) FILTER (WHERE copy_status = 'done')::int AS copy_done FROM articles GROUP BY run_id");
+    for (const r of a.rows) stats.set(r.run_id, { articles: r.articles, copy_done: r.copy_done, campaigns: 0, uploaded: 0, enabled: 0 });
+    const c = await this.pool.query("SELECT run_id, COUNT(*)::int AS campaigns, COUNT(*) FILTER (WHERE status = 'uploaded')::int AS uploaded, COUNT(*) FILTER (WHERE enabled_at IS NOT NULL)::int AS enabled FROM campaigns GROUP BY run_id");
+    for (const r of c.rows) stats.set(r.run_id, { ...(stats.get(r.run_id) ?? { articles: 0, copy_done: 0 }), campaigns: r.campaigns, uploaded: r.uploaded, enabled: r.enabled });
+    return stats;
+  }
+
   // URLs of this list that are already in an earlier run (for the warning; they are still imported).
   async urlsInEarlierRuns(urls: string[]): Promise<{ url: string; run_id: number; run_name: string }[]> {
     if (urls.length === 0) return [];
@@ -643,6 +653,22 @@ export class RunDb {
 
   async setAdApproval(adId: string, approval: string, topics: string): Promise<void> {
     await this.changed('UPDATE articles SET approval = $3, policy_topics = $4 WHERE run_id = $1 AND ad_id = $2', [adId, approval, topics]);
+  }
+
+  // Campaigns whose name, or one of whose articles (title, URL or keyword), contains the text.
+  async campaignsMatching(text: string): Promise<CampaignRow[]> {
+    const like = `%${text.replace(/[\\%_]/g, (m) => `\\${m}`)}%`;
+    return this.rows(
+      `SELECT c.* FROM campaigns c WHERE c.run_id = $1 AND (c.name ILIKE $2 OR EXISTS (
+         SELECT 1 FROM articles a WHERE a.run_id = c.run_id AND a.campaign = c.name AND (a.title ILIKE $2 OR a.url ILIKE $2 OR a.keywords::text ILIKE $2)))
+       ORDER BY c.position`,
+      [like],
+    );
+  }
+
+  // Ad groups and articles per campaign, for the structure pages.
+  async allCampaignSizes(): Promise<{ campaign: string; ad_groups: number; ads: number }[]> {
+    return this.rows("SELECT campaign, COUNT(DISTINCT ad_group)::int AS ad_groups, COUNT(*)::int AS ads FROM articles WHERE run_id = $1 AND campaign <> '' GROUP BY campaign");
   }
 
   // ---------- counts for the dashboard ----------
