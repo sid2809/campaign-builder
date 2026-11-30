@@ -117,6 +117,11 @@ test('full flow through the dashboard: domain, run with review and pilot, confir
   assert.match(waitingPage, /early = \[5, 10\]/, 'the first checks come after 5 and 15 seconds');
   // Waiting for the user is not "work in progress": the page says so, and the script stops after its grace time.
   assert.match(waitingPage, /id="auto-update" data-working="0"/);
+  // The note about the worker follows the worker's mode (a worker started on a schedule is off between starts).
+  assert.match(waitingPage, /The worker acts about once a minute\.<\/p>/);
+  await app.setSetting('worker_mode', 'scheduled');
+  assert.match(await (await get(runPath)).text(), /When there is none it is switched off, and it starts again within about 5 minutes/);
+  await app.setSetting('worker_mode', 'always');
   assert.doesNotMatch(await (await get(`${runPath}/review`)).text(), /visibilitychange/);
   const themesPage = await (await get(`${runPath}/review`)).text();
   assert.match(themesPage, /Chicken\nCakes<\/textarea>/);

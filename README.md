@@ -67,6 +67,27 @@ Two services from this repo and one Postgres database, in the same project. Both
 
 Run exactly one worker (one replica): two workers would both act on the same runs.
 
+### No cost while there is no work (optional)
+
+By default both services run all the time. To stop paying for them while nothing is happening:
+
+**Worker.** Set both of these on the worker service, together (either one alone is wrong):
+
+1. Variable `EXIT_WHEN_IDLE` = `1`. The worker then exits when a pass changed nothing, no model batch is out and no
+   campaign is due within 6 minutes. Every start makes at least one full pass first.
+2. Settings > Cron Schedule = `*/5 * * * *`. Railway starts the worker every 5 minutes; a start is skipped while the
+   worker is still running.
+
+With only the variable, the worker exits and nothing starts it again. With only the schedule, the worker never exits,
+so nothing changes. The cost: after a pause, a click on the dashboard (or a new run) is picked up within about
+5 minutes instead of one. While a run is working, the worker stays on and passes once a minute as before.
+
+**Dashboard.** Settings > Deploy > Serverless on. Railway puts it to sleep after about 10 minutes without traffic and
+wakes it on the next visit (the first page can be slow or fail once). The dashboard has no background work and its
+database connections close after 10 seconds without use, so it can sleep. The setting applies from the next deploy.
+
+**Postgres** stays on.
+
 ## Develop
 
 ```

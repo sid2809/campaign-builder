@@ -4,7 +4,7 @@
 // They share only the database.
 import { AppDb } from './db.ts';
 import { createWeb } from './web.ts';
-import { tickAll, type Deps } from './engine.ts';
+import { tickAll, passAndCheckIdle, type Deps } from './engine.ts';
 import { anthropicBatchClient } from './copy.ts';
 import { googleAdsPort, type AdsPort } from './ads.ts';
 import { TICK_SECONDS } from './config.ts';
@@ -12,6 +12,7 @@ import { log } from './log.ts';
 
 export const WEB_ENV = ['DATABASE_URL', 'APP_PASSWORD'];
 export const WORKER_ENV = ['DATABASE_URL', 'ANTHROPIC_API_KEY', 'GOOGLE_ADS_DEVELOPER_TOKEN', 'GOOGLE_ADS_LOGIN_CUSTOMER_ID', 'GOOGLE_ADS_CLIENT_ID', 'GOOGLE_ADS_CLIENT_SECRET', 'GOOGLE_ADS_REFRESH_TOKEN'];
+export const exitWhenIdleSet = (value: string | undefined) => ['1', 'true', 'yes', 'on'].includes((value ?? '').trim().toLowerCase());
 const missing = (names: string[]) => names.filter((name) => !process.env[name]);
 const sleep = (seconds: number) => new Promise((resolve) => setTimeout(resolve, seconds * 1000));
 
@@ -62,10 +63,23 @@ async function worker(): Promise<void> {
       return created;
     },
   };
-  log('worker started');
+  // EXIT_WHEN_IDLE=1 is for a worker that Railway starts on a cron schedule: it works while there is work
+  // and exits when there is none, so nothing is billed in between. Without it the worker never exits.
+  const exitWhenIdle = exitWhenIdleSet(env.EXIT_WHEN_IDLE);
+  await app.setSetting('worker_mode', exitWhenIdle ? 'scheduled' : 'always');
+  log(exitWhenIdle ? 'worker started (EXIT_WHEN_IDLE is on: it exits when there is no work; the cron schedule starts it again)' : 'worker started');
   for (;;) {
     try {
-      await tickAll(deps);
+      if (exitWhenIdle) {
+        const { idle, reason } = await passAndCheckIdle(deps);
+        if (idle) {
+          log(`worker: no work (${reason}). Exiting until the next scheduled start`);
+          await app.close();
+          process.exit(0);
+        }
+      } else {
+        await tickAll(deps);
+      }
     } catch (error) {
       log(`worker error: ${(error as Error).stack ?? error}`);
     }

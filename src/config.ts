@@ -60,4 +60,8 @@ export const KITCHEN_COPY_RULES = [
 ].join('\n');
 
 export const TICK_SECONDS = 60;
+// With EXIT_WHEN_IDLE=1 the worker exits when a pass changed nothing and nothing is due soon; Railway's cron
+// schedule starts it again. A campaign due within this many minutes keeps the worker running (the shortest
+// cron schedule Railway allows is 5 minutes).
+export const IDLE_STAY_MINUTES = 6;
 export const SYNC_EVERY_HOURS = 24;

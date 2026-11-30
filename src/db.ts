@@ -246,6 +246,45 @@ export class AppDb {
     return (await this.pool.query('SELECT r.*, d.name AS domain_name FROM runs r JOIN domains d ON d.id = r.domain_id ORDER BY r.id DESC')).rows;
   }
 
+  // A short code for everything the worker's passes can change or act on (run state, batches, articles,
+  // campaigns), so two readings can be compared: equal readings mean a pass changed nothing and nobody
+  // asked for anything in between. Left out on purpose: the status text, the operation count and the
+  // 'held' time, which are rewritten on every pass while a run only waits.
+  async workFingerprint(): Promise<string> {
+    const { rows } = await this.pool.query(`
+      SELECT md5(concat_ws('|',
+        (SELECT coalesce(string_agg(id || ':' || finished || ':' || coalesce(waiting, ''), ',' ORDER BY id), '') FROM runs),
+        (SELECT coalesce(md5(string_agg(run_id || ':' || key || '=' || value, ',' ORDER BY run_id, key)), '') FROM run_state WHERE key <> 'held'),
+        (SELECT coalesce(string_agg(x, ',' ORDER BY x), '') FROM (
+          SELECT concat_ws(':', run_id, copy_status, ad_status, count(*), sum(copy_attempts), sum(tag_attempts), count(theme), count(topic), count(batch_id), count(tag_batch), count(approval), count(NULLIF(campaign, ''))) AS x
+          FROM articles GROUP BY run_id, copy_status, ad_status) a),
+        (SELECT coalesce(md5(string_agg(concat_ws(':', run_id, name, wave, status, attempts, coalesce(requested, ''), coalesce(campaign_id, ''), coalesce(enabled_at::text, '')), ',' ORDER BY run_id, name)), '') FROM campaigns),
+        (SELECT coalesce(string_agg(id || ':' || status, ',' ORDER BY id), '') FROM batches),
+        (SELECT coalesce(string_agg(key || '=' || value, ',' ORDER BY key), '') FROM app_settings WHERE key IN ('google_quota_until', 'daily_cap', 'google_lists_error'))
+      )) AS code`);
+    return rows[0].code;
+  }
+
+  // Model batches that have been sent and not collected yet.
+  async openBatches(): Promise<number> {
+    return (await this.pool.query("SELECT COUNT(*)::int AS n FROM batches WHERE status = 'open'")).rows[0].n;
+  }
+
+  // The 'held' times of runs the speed limit is holding back (when their next campaign is due).
+  async heldUntil(): Promise<number[]> {
+    const { rows } = await this.pool.query("SELECT s.value FROM run_state s JOIN runs r ON r.id = s.run_id WHERE s.key = 'held' AND s.value <> '' AND NOT r.finished");
+    const times: number[] = [];
+    for (const row of rows) {
+      try {
+        const until = Date.parse(JSON.parse(row.value).until);
+        if (Number.isFinite(until)) times.push(until);
+      } catch {
+        // not a held time
+      }
+    }
+    return times;
+  }
+
   async activeRuns(): Promise<RunRow[]> {
     return (await this.pool.query('SELECT * FROM runs WHERE NOT finished ORDER BY id')).rows;
   }

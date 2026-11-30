@@ -9,7 +9,7 @@ import { collectCopyBatches, submitCopyBatch, type BatchClient } from './copy.ts
 import { runGrouping } from './grouping.ts';
 import { AdsError, isQuotaError, type AdsPort } from './ads.ts';
 import { preflight, resolveTargets, campaignsInAccount, uploadCampaign, topUpCampaign, enableWave, applyCampaignRequests, removeRunCampaigns, speedGate, sync, QuotaReached, googleQuotaExhausted } from './upload.ts';
-import { DEFAULT_DAILY_CAP, SYNC_EVERY_HOURS, UPLOAD_MAX_ATTEMPTS, type Wave } from './config.ts';
+import { DEFAULT_DAILY_CAP, IDLE_STAY_MINUTES, SYNC_EVERY_HOURS, UPLOAD_MAX_ATTEMPTS, type Wave } from './config.ts';
 import type { RunSettings } from './settings.ts';
 import { ensureLists } from './lists.ts';
 import { log } from './log.ts';
@@ -256,5 +256,33 @@ export async function tickAll(deps: Deps): Promise<void> {
       if ((await deps.app.forRun(id).get('stopped')) !== '1') await deps.app.forRun(id).setStatus(`Error (will retry next minute): ${message.slice(0, 300)}`);
       log(`run ${id}: error: ${(error as Error).stack ?? message}`);
     }
+  }
+}
+
+// One pass, then: may the worker exit until its next scheduled start? Only when all of this is true:
+//   - the pass changed nothing and the dashboard asked for nothing while it ran;
+//   - no model batch is out (their answers are collected as soon as they are ready);
+//   - no campaign held back by a speed limit is due within IDLE_STAY_MINUTES.
+// Every start of the worker makes at least one full pass before this is asked, so a wrong "idle" can only
+// delay work until the next scheduled start; it can never stop it.
+export async function passAndCheckIdle(deps: Deps): Promise<{ idle: boolean; reason: string }> {
+  let before: string;
+  try {
+    before = await deps.app.workFingerprint();
+  } catch (error) {
+    await tickAll(deps);
+    return { idle: false, reason: `the state could not be read (${(error as Error).message})` };
+  }
+  await tickAll(deps);
+  try {
+    if ((await deps.app.workFingerprint()) !== before) return { idle: false, reason: 'the pass made progress or something was asked for' };
+    const open = await deps.app.openBatches();
+    if (open > 0) return { idle: false, reason: `${open} model ${open === 1 ? 'batch is' : 'batches are'} out` };
+    const now = Date.now();
+    const soon = (await deps.app.heldUntil()).filter((until) => until > now - 60_000 && until <= now + IDLE_STAY_MINUTES * 60_000);
+    if (soon.length > 0) return { idle: false, reason: `a campaign is due at ${new Date(Math.min(...soon)).toISOString().slice(11, 16)} UTC` };
+    return { idle: true, reason: 'nothing changed, no model batch is out, no campaign is due soon' };
+  } catch (error) {
+    return { idle: false, reason: `the state could not be read (${(error as Error).message})` };
   }
 }

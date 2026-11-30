@@ -5,7 +5,7 @@ import { H, D, P, FakeAds, FakeBatches, freshDb } from './fakes.ts';
 import { cleanPaths, parseAdCopy, salvageAdCopy, systemPrompt } from '../src/adcopy.ts';
 import { AdsError } from '../src/ads.ts';
 import { AppDb } from '../src/db.ts';
-import { tickRun, tickAll, type Deps } from '../src/engine.ts';
+import { tickRun, tickAll, passAndCheckIdle, type Deps } from '../src/engine.ts';
 import { paceCheck } from '../src/upload.ts';
 import { readInput } from '../src/csv.ts';
 import { reportRows } from '../src/report.ts';
@@ -798,4 +798,98 @@ test('speed: a run and its account both limited, the slower one decides; campaig
   await app.pool.query('UPDATE campaigns SET uploaded_at = NULL');
   await ticks(1);
   assert.equal(ads.live().length, 2);
+});
+
+// ---------- exit when idle (a worker started on a schedule) ----------
+test('idle check: with no runs at all the worker may exit', async () => {
+  const app = await freshDb();
+  open.push(app);
+  const deps: Deps = { app, batches: new FakeBatches(), adsFor: () => new FakeAds() };
+  await passAndCheckIdle(deps); // the first pass may load Google's lists
+  assert.equal((await passAndCheckIdle(deps)).idle, true);
+});
+
+test('idle check: a run keeps the worker until it waits for you, your click wakes it, and a finished upload lets it exit', async () => {
+  const { app, ads, db, deps, runId } = await setup({ review: true });
+  const untilIdle = async () => {
+    for (let i = 1; i <= 40; i++) if ((await passAndCheckIdle(deps)).idle) return i;
+    assert.fail('the worker never became idle');
+  };
+  // From import to "review and approve": every pass does something, so the worker stays.
+  assert.equal((await passAndCheckIdle(deps)).idle, false);
+  await untilIdle();
+  let run = (await app.run(runId))!;
+  assert.ok(run.waiting, `the worker went idle while the run was not waiting for you: ${run.status}`);
+  assert.equal(ads.live().length, 0);
+  assert.equal((await passAndCheckIdle(deps)).idle, true, 'it stays idle while nothing is asked');
+  // Whatever the run waits for (the theme list, then the approval), a click is seen by the next pass.
+  for (let step = 0; step < 4 && run.waiting; step++) {
+    if (run.waiting === 'approve') await db.set('approved', '1');
+    else await db.set('themes', (await db.get('themes_proposed'))!);
+    assert.equal((await passAndCheckIdle(deps)).idle, false, `a click on "${run.waiting}" must keep the worker`);
+    await untilIdle();
+    run = (await app.run(runId))!;
+  }
+  // Everything is uploaded (paused); nothing is left until you enable.
+  const campaigns = await db.campaigns();
+  assert.ok(campaigns.length > 0 && campaigns.every((c) => c.status === 'uploaded'), run.status);
+  assert.match(run.status, /^Uploaded \(paused\)/);
+  assert.equal((await passAndCheckIdle(deps)).idle, true);
+  // "Enable" from the dashboard, a row's Pause, and Delete are all seen by the next pass.
+  await db.set('enable_rest', 'requested');
+  assert.equal((await passAndCheckIdle(deps)).idle, false);
+  await untilIdle();
+  assert.ok(ads.live().every((c) => c.fields.status === enums.CampaignStatus.ENABLED));
+  assert.equal(await db.requestCampaigns('pause', [campaigns[0].name]), 1);
+  assert.equal((await passAndCheckIdle(deps)).idle, false);
+  await untilIdle();
+  await db.set('delete_requested', 'record');
+  assert.equal((await passAndCheckIdle(deps)).idle, false);
+  assert.equal(await app.run(runId), undefined);
+});
+
+test('idle check: a model batch that is out keeps the worker, however long it takes', async () => {
+  const { app, deps, batches } = await setup();
+  batches.runningChecks = Infinity; // batches are accepted but their answers are never ready
+  for (let i = 0; i < 5; i++) {
+    const check = await passAndCheckIdle(deps);
+    assert.equal(check.idle, false, check.reason);
+  }
+  assert.ok((await app.openBatches()) > 0);
+  assert.match((await passAndCheckIdle(deps)).reason, /batch/);
+});
+
+test('idle check: a speed limit lets the worker exit between campaigns, but not when the next one is due soon', async () => {
+  // 2 campaigns an hour: the next campaign is 30 minutes away, so the worker may exit and come back.
+  const slow = await setup({ speed: 2 });
+  let idleAt = 0;
+  for (let i = 1; i <= 30 && !idleAt; i++) if ((await passAndCheckIdle(slow.deps)).idle) idleAt = i;
+  assert.ok(idleAt > 0, 'with the next campaign 30 minutes away the worker must be able to exit');
+  const uploaded = (await slow.db.campaigns()).filter((c) => c.status === 'uploaded').length;
+  assert.equal(uploaded, 1, 'exactly one campaign is created before the speed limit holds the run');
+  assert.match((await slow.app.run(slow.runId))!.status, /Next campaign at/);
+  // 20 campaigns an hour: the next one is 3 minutes away, so the worker stays.
+  const fast = await setup({ speed: 20 });
+  let held = false;
+  for (let i = 0; i < 30 && !held; i++) {
+    const check = await passAndCheckIdle(fast.deps);
+    assert.equal(check.idle, false, check.reason);
+    held = /due at/.test(check.reason);
+  }
+  assert.ok(held, 'the worker must say a campaign is due soon');
+});
+
+test('idle check: waiting for the daily cap lets the worker exit; nothing is lost and the upload carries on later', async () => {
+  const { app, db, deps, runId } = await setup();
+  await app.setSetting('daily_cap', '120');
+  let idleAt = 0;
+  for (let i = 1; i <= 30 && !idleAt; i++) if ((await passAndCheckIdle(deps)).idle) idleAt = i;
+  assert.ok(idleAt > 0);
+  assert.match((await app.run(runId))!.status, /^Waiting: daily API cap 120 reached/);
+  const before = (await db.campaigns()).filter((c) => c.status === 'uploaded').length;
+  assert.ok((await db.campaigns()).some((c) => c.status === 'pending'));
+  // A day later the operations are no longer counted: the next start of the worker carries on.
+  await app.pool.query('UPDATE ops SET ts = ts - $1', [25 * 3600 * 1000]);
+  assert.equal((await passAndCheckIdle(deps)).idle, false);
+  assert.ok((await db.campaigns()).filter((c) => c.status === 'uploaded').length > before);
 });

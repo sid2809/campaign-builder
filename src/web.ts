@@ -810,6 +810,10 @@ document.getElementById('run').addEventListener('input', function () {
     const [state, counts, campaigns, domain] = [await db.state(), await db.counts(), await db.campaigns(), await app.domain(run.domain_id)];
     const s = run.settings;
     const lists = await loadLists(app);
+    // A worker started on a schedule (EXIT_WHEN_IDLE) is not running between its starts.
+    const workerNote = (await app.getSetting('worker_mode')) === 'scheduled'
+      ? 'The worker acts about once a minute while there is work. When there is none it is switched off, and it starts again within about 5 minutes, so the first step after a pause can take that long.'
+      : 'The worker acts about once a minute.';
     const dailyOn = state.daily_sync !== 'off';
     const deleting = state.delete_requested === 'record' || state.delete_requested === 'remove';
     const stopped = state.stopped === '1';
@@ -967,7 +971,7 @@ ${view.message ? `<div class="note ok">${esc(view.message)}</div>` : ''}
 ${deleting ? `<div class="note warn">This run is being deleted${state.delete_requested === 'remove' ? ', and its campaigns are being removed from Google Ads' : ''}. It disappears from the list within a minute.</div>` : ''}
 ${tabs}
 ${content}
-<p class="hint" id="auto-update" data-working="${runIsWorking(run.status, run.waiting) ? '1' : '0'}">This page updates by itself every ${RUN_PAGE_REFRESH_SECONDS} seconds while work is in progress, at most ${RUN_PAGE_REFRESH_MAX_REQUESTS} times (${RUN_PAGE_REFRESH_MAX_MINUTES} minutes). After that you have to reload the page yourself. The worker acts about once a minute.</p>
+<p class="hint" id="auto-update" data-working="${runIsWorking(run.status, run.waiting) ? '1' : '0'}">This page updates by itself every ${RUN_PAGE_REFRESH_SECONDS} seconds while work is in progress, at most ${RUN_PAGE_REFRESH_MAX_REQUESTS} times (${RUN_PAGE_REFRESH_MAX_MINUTES} minutes). After that you have to reload the page yourself. ${workerNote}</p>
 ${RUN_PAGE_REFRESH_SCRIPT}`,
     );
   }
