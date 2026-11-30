@@ -50,18 +50,23 @@ export function runIsWorking(status: string, waiting: string | null): boolean {
   return !/^(Stopped|Uploaded|Pilot uploaded|Nothing was uploaded|Waiting: )/.test(status);
 }
 
+// The first two checks come sooner (a button was probably just clicked): after 5 and 15 seconds.
+export const RUN_PAGE_REFRESH_EARLY_SECONDS = [5, 10];
+
 export const RUN_PAGE_REFRESH_SCRIPT = `<script>
 (function () {
-  var requests = 0, lastWorking = Date.now();
+  var requests = 0, lastWorking = Date.now(), lastCheck = 0, stopped = false, timer = null, early = [${RUN_PAGE_REFRESH_EARLY_SECONDS.join(', ')}];
   function marker() { return document.getElementById('auto-update'); }
-  function stop(text) { clearInterval(timer); var m = marker(); if (m && text) m.textContent = text; }
-  var timer = setInterval(function () {
-    if (document.hidden) return;
+  function stop(text) { stopped = true; clearTimeout(timer); var m = marker(); if (m && text) m.textContent = text; }
+  function plan() { if (stopped) return; clearTimeout(timer); timer = setTimeout(check, (early.length ? early.shift() : ${RUN_PAGE_REFRESH_SECONDS}) * 1000); }
+  function check() {
+    if (stopped) return;
+    if (document.hidden) return plan();
     var m = marker();
     if (m && m.dataset.working === '1') lastWorking = Date.now();
     if (requests >= ${RUN_PAGE_REFRESH_MAX_REQUESTS}) return stop('Auto-update stopped after ${RUN_PAGE_REFRESH_MAX_REQUESTS} updates (${RUN_PAGE_REFRESH_MAX_MINUTES} minutes). Reload the page yourself to see progress.');
     if (Date.now() - lastWorking > ${RUN_PAGE_REFRESH_GRACE_MINUTES} * 60000) return stop('Auto-update is off: nothing is in progress. Reload the page to check again.');
-    requests++;
+    requests++; lastCheck = Date.now();
     fetch(location.href, { credentials: 'same-origin', cache: 'no-store' }).then(function (r) {
       if (r.redirected) { stop(''); return null; }
       return r.ok ? r.text() : null;
@@ -72,8 +77,16 @@ export const RUN_PAGE_REFRESH_SCRIPT = `<script>
       var active = document.activeElement;
       var busy = (active && now && now.contains(active) && /^(INPUT|TEXTAREA|SELECT)$/.test(active.tagName)) || (now && now.querySelector('details.menu[open]'));
       if (next && now && !busy && next.innerHTML !== now.innerHTML) now.innerHTML = next.innerHTML;
-    }).catch(function () {});
-  }, ${RUN_PAGE_REFRESH_SECONDS} * 1000);
+    }).catch(function () {}).then(plan);
+  }
+  // Back on this tab after being away: look at once instead of waiting for the next turn. Time spent away
+  // does not count as "nothing in progress".
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden || stopped) return;
+    lastWorking = Date.now();
+    if (Date.now() - lastCheck > 3000) check();
+  });
+  plan();
 })();
 </script>`;
 

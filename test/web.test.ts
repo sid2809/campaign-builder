@@ -113,10 +113,11 @@ test('full flow through the dashboard: domain, run with review and pilot, confir
   assert.match(waitingPage, /Confirm the themes/);
   // The run page updates by itself; the review page (which has a text box to edit) does not.
   assert.match(waitingPage, /updates by itself every 30 seconds while work is in progress, at most 30 times \(15 minutes\)\. After that you have to reload the page yourself\./);
-  assert.equal(waitingPage.split('setInterval(').length - 1, 1);
+  assert.equal(waitingPage.split("document.addEventListener('visibilitychange'").length - 1, 1);
+  assert.match(waitingPage, /early = \[5, 10\]/, 'the first checks come after 5 and 15 seconds');
   // Waiting for the user is not "work in progress": the page says so, and the script stops after its grace time.
   assert.match(waitingPage, /id="auto-update" data-working="0"/);
-  assert.doesNotMatch(await (await get(`${runPath}/review`)).text(), /setInterval\(/);
+  assert.doesNotMatch(await (await get(`${runPath}/review`)).text(), /visibilitychange/);
   const themesPage = await (await get(`${runPath}/review`)).text();
   assert.match(themesPage, /Chicken\nCakes<\/textarea>/);
   // A button that doesn't belong to the current state changes nothing.

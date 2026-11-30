@@ -188,6 +188,12 @@ const THEME_SCRIPT = `<script>
     });
   });
   draw(current());
+  // A message in the address (?msg=...) is shown once: it is taken out of the address, so a reload or the
+  // page's own update does not bring it back.
+  try {
+    var here = new URL(location.href);
+    if (here.searchParams.has('msg')) { here.searchParams.delete('msg'); history.replaceState(null, '', here.pathname + (here.searchParams.toString() ? '?' + here.searchParams.toString() : '') + here.hash); }
+  } catch (e) {}
   // A "More" menu closes when you click outside it.
   document.addEventListener('click', function (e) {
     document.querySelectorAll('details.menu[open]').forEach(function (d) { if (!d.contains(e.target)) d.removeAttribute('open'); });
