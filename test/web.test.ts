@@ -112,7 +112,7 @@ test('full flow through the dashboard: domain, run with review and pilot, confir
   const waitingPage = await (await get(runPath)).text();
   assert.match(waitingPage, /Confirm the themes/);
   // The run page updates by itself; the review page (which has a text box to edit) does not.
-  assert.match(waitingPage, /updates by itself every 15 seconds while work is in progress, for at most 30 minutes/);
+  assert.match(waitingPage, /updates by itself every 30 seconds while work is in progress, at most 30 times \(15 minutes\)\. After that you have to reload the page yourself\./);
   assert.equal(waitingPage.split('setInterval(').length - 1, 1);
   // Waiting for the user is not "work in progress": the page says so, and the script stops after its grace time.
   assert.match(waitingPage, /id="auto-update" data-working="0"/);
