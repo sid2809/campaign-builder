@@ -30,6 +30,26 @@ class HttpError extends Error {
   }
 }
 
+// The run page fetches itself and swaps in the new content, so progress shows without a reload.
+// It stops if the session has ended (the fetch lands on the login page) and skips hidden tabs.
+export const RUN_PAGE_REFRESH_SECONDS = 15;
+export const RUN_PAGE_REFRESH_SCRIPT = `<script>
+(function () {
+  var timer = setInterval(function () {
+    if (document.hidden) return;
+    fetch(location.href, { credentials: 'same-origin', cache: 'no-store' }).then(function (r) {
+      if (r.redirected || !r.ok) { if (r.redirected) clearInterval(timer); return null; }
+      return r.text();
+    }).then(function (html) {
+      if (!html) return;
+      var next = new DOMParser().parseFromString(html, 'text/html').querySelector('main');
+      var now = document.querySelector('main');
+      if (next && now && next.innerHTML !== now.innerHTML) now.innerHTML = next.innerHTML;
+    }).catch(function () {});
+  }, ${RUN_PAGE_REFRESH_SECONDS} * 1000);
+})();
+</script>`;
+
 export function createWeb(app: AppDb, options: WebOptions): Server {
   const secret = options.secret || createHash('sha256').update(`campaign-builder:${options.password}`).digest('hex');
   const sign = (value: string) => createHmac('sha256', secret).update(value).digest('hex');
@@ -389,7 +409,8 @@ ${message ? `<div class="note ok">${esc(message)}</div>` : ''}
 <div class="actions">${buttons.join('')}</div>
 ${state.preflight_notes ? `<p class="hint" style="margin-top:12px"><b>Preflight ${esc(state.preflight ?? '')}:</b> ${esc(state.preflight_notes)}</p>` : ''}
 <p class="hint">Daily sync of Google's review results: <b>${dailyOn ? 'on' : 'off'}</b>${dailyOn ? ` (once a day, for ${DAILY_SYNC_DAYS} days after the last upload)` : ''}. "Refresh now" works either way.${state.last_sync ? ` Last fetched ${fmtDate(state.last_sync)}.` : ''}</p>
-<p class="hint">This page does not refresh by itself; reload it to see progress. The worker acts about once a minute.</p></div>
+<p class="hint">This page updates by itself every ${RUN_PAGE_REFRESH_SECONDS} seconds while it is open. The worker acts about once a minute.</p></div>
+${RUN_PAGE_REFRESH_SCRIPT}
 <div class="grid" style="margin-bottom:18px">
 ${stat(counts.articles, 'articles')}${stat(counts.skipped, "rows that can't become an ad")}${stat(counts.copy_done, 'with ad copy')}${stat(counts.campaigns, 'campaigns planned')}
 ${stat(counts.campaigns_uploaded, 'campaigns created')}${stat(counts.campaigns_enabled, 'campaigns enabled')}${stat(counts.ads_uploaded, 'ads created')}

@@ -109,7 +109,12 @@ test('full flow through the dashboard: domain, run with review and pilot, confir
 
   // Waits for the themes.
   await ticks(3);
-  assert.match(await (await get(runPath)).text(), /Confirm the themes/);
+  const waitingPage = await (await get(runPath)).text();
+  assert.match(waitingPage, /Confirm the themes/);
+  // The run page updates by itself; the review page (which has a text box to edit) does not.
+  assert.match(waitingPage, /updates by itself every 15 seconds/);
+  assert.equal(waitingPage.split('setInterval(').length - 1, 1);
+  assert.doesNotMatch(await (await get(`${runPath}/review`)).text(), /setInterval\(/);
   const themesPage = await (await get(`${runPath}/review`)).text();
   assert.match(themesPage, /Chicken\nCakes<\/textarea>/);
   // A button that doesn't belong to the current state changes nothing.
