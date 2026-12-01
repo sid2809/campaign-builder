@@ -92,6 +92,7 @@ CREATE TABLE IF NOT EXISTS batches (
   request_count INTEGER NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- No longer used (the app stopped counting operations); kept so older databases need no change.
 CREATE TABLE IF NOT EXISTS ops (
   ts BIGINT NOT NULL,
   count INTEGER NOT NULL,
@@ -260,7 +261,7 @@ export class AppDb {
           FROM articles GROUP BY run_id, copy_status, ad_status) a),
         (SELECT coalesce(md5(string_agg(concat_ws(':', run_id, name, wave, status, attempts, coalesce(requested, ''), coalesce(campaign_id, ''), coalesce(enabled_at::text, '')), ',' ORDER BY run_id, name)), '') FROM campaigns),
         (SELECT coalesce(string_agg(id || ':' || status, ',' ORDER BY id), '') FROM batches),
-        (SELECT coalesce(string_agg(key || '=' || value, ',' ORDER BY key), '') FROM app_settings WHERE key IN ('google_quota_until', 'daily_cap', 'google_lists_error'))
+        (SELECT coalesce(string_agg(key || '=' || value, ',' ORDER BY key), '') FROM app_settings WHERE key IN ('google_quota_until', 'google_lists_error'))
       )) AS code`);
     return rows[0].code;
   }
@@ -388,8 +389,7 @@ export class AppDb {
     return r.rows;
   }
 
-  // Removes a run and everything recorded for it. The count of Google Ads operations (ops) is kept:
-  // it belongs to the day's limit, not to the run. Nothing in Google Ads is touched here.
+  // Removes a run and everything recorded for it. Nothing in Google Ads is touched here.
   async deleteRun(id: number): Promise<void> {
     await this.tx(async (q) => {
       for (const table of ['articles', 'skipped_rows', 'campaigns', 'batches', 'run_state']) await q.query(`DELETE FROM ${table} WHERE run_id = $1`, [id]);
@@ -398,14 +398,6 @@ export class AppDb {
   }
 
   // ---------- API quota (shared by every run) ----------
-  async addOps(count: number, kind: string, runId?: number): Promise<void> {
-    if (count !== 0) await this.pool.query('INSERT INTO ops (ts, count, kind, run_id) VALUES ($1, $2, $3, $4)', [Date.now(), count, kind, runId ?? null]);
-  }
-
-  async opsLast24h(): Promise<number> {
-    const r = await this.pool.query('SELECT COALESCE(SUM(count), 0)::int AS n FROM ops WHERE ts > $1', [Date.now() - 24 * 3600 * 1000]);
-    return r.rows[0].n;
-  }
 
   forRun(runId: number): RunDb {
     return new RunDb(this, runId);

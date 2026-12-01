@@ -34,7 +34,6 @@ export async function ensureLists(app: AppDb, adsFor: (customerId: string) => Ad
   for (const account of [...new Set(accounts.filter(Boolean))]) {
     try {
       const ads = adsFor(account);
-      await app.addOps(2, 'country and language lists');
       const countryRows = await ads.query(
         "SELECT geo_target_constant.id, geo_target_constant.name, geo_target_constant.country_code FROM geo_target_constant WHERE geo_target_constant.target_type = 'Country' AND geo_target_constant.status = 'ENABLED'",
       );

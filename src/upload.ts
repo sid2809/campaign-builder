@@ -19,42 +19,40 @@ import {
   cleanCustomerId,
   keywordKey,
 } from './ads.ts';
-import { RSA_FINAL_URL_SUFFIX, SYNC_RESERVE, UPLOAD_MAX_ATTEMPTS, WAVES, type Wave } from './config.ts';
+import { RSA_FINAL_URL_SUFFIX, UPLOAD_MAX_ATTEMPTS, WAVES, type Wave } from './config.ts';
 import { speedOf, type RunSettings } from './settings.ts';
 import { log } from './log.ts';
 
 export class QuotaReached extends Error {}
 
-// Checks the 24-hour operation budget (shared by every run) before any Google Ads call. Every call is counted.
-// `reserve` keeps operations free under the cap (uploads leave room for the sync).
-export async function spend(app: AppDb, cap: number, count: number, kind: string, runId: number, reserve = 0): Promise<void> {
-  const used = await app.opsLast24h();
-  if (used + count > cap - reserve) throw new QuotaReached(`daily API cap ${cap} reached (${used} used in the last 24 h, ${count} more needed for ${kind})`);
-  await app.addOps(count, kind, runId);
-}
-
-// Google refused for quota: wait until the time Google gives; the refused call isn't counted, no try is used.
-export async function googleQuotaExhausted(app: AppDb, error: AdsError, refund: number, runId: number): Promise<QuotaReached> {
-  await app.addOps(-refund, 'refused by Google (quota)', runId);
-  const until = new Date(Date.now() + quotaRetrySeconds(error) * 1000);
+// The app does not count operations. It sends requests until Google refuses one because the developer token's
+// daily limit is used up; then every run waits until the time Google gives, and carries on.
+// The refused request created nothing (a request is all or nothing) and uses none of a campaign's tries.
+export const QUOTA_HITS_KEPT = 50;
+export async function googleQuotaExhausted(app: AppDb, error: AdsError, runId: number): Promise<QuotaReached> {
+  const now = new Date();
+  const until = new Date(now.getTime() + quotaRetrySeconds(error) * 1000);
   await app.setSetting('google_quota_until', until.toISOString());
+  let hits: string[] = [];
+  try {
+    const saved = JSON.parse((await app.getSetting('google_quota_hits')) ?? '[]');
+    if (Array.isArray(saved)) hits = saved.filter((h) => typeof h === 'string');
+  } catch {
+    hits = [];
+  }
+  hits.push(now.toISOString());
+  await app.setSetting('google_quota_hits', JSON.stringify(hits.slice(-QUOTA_HITS_KEPT)));
+  log(`run ${runId}: Google refused a request: the daily limit is used up. Waiting until ${until.toISOString()}`);
   return new QuotaReached(`Google's daily API limit for the developer token is used up (shared with other tools on it). Resuming at ${until.toISOString()}`);
 }
 
-const rowsToOps = (rows: number) => Math.max(1, Math.ceil(rows / 10000));
-
-async function queryCounted(db: RunDb, ads: AdsPort, cap: number, gaql: string, kind: string): Promise<Record<string, any>[]> {
-  await spend(db.app, cap, 1, kind, db.runId);
-  const rows = await ads.query(gaql);
-  await db.app.addOps(rowsToOps(rows.length) - 1, kind, db.runId);
-  return rows;
-}
+const queryCounted = (db: RunDb, ads: AdsPort, gaql: string, kind: string): Promise<Record<string, any>[]> => ads.query(gaql);
 
 const gaqlList = (values: string[]) => values.map(gaqlString).join(', ');
 
 // ---------- labels, locations, languages ----------
 // Asks Google for the run's labels (creating the missing ones), countries and languages. Saved once per run.
-export async function resolveTargets(db: RunDb, ads: AdsPort, settings: RunSettings, cap: number): Promise<Targets> {
+export async function resolveTargets(db: RunDb, ads: AdsPort, settings: RunSettings): Promise<Targets> {
   const saved = await db.get('targets');
   if (saved) return JSON.parse(saved);
 
@@ -62,7 +60,6 @@ export async function resolveTargets(db: RunDb, ads: AdsPort, settings: RunSetti
   const countryRows = settings.countries.length === 0 ? [] : await queryCounted(
     db,
     ads,
-    cap,
     `SELECT geo_target_constant.id, geo_target_constant.name, geo_target_constant.country_code FROM geo_target_constant
      WHERE geo_target_constant.country_code IN (${gaqlList(settings.countries)}) AND geo_target_constant.target_type = 'Country' AND geo_target_constant.status = 'ENABLED'`,
     'countries lookup',
@@ -79,7 +76,6 @@ export async function resolveTargets(db: RunDb, ads: AdsPort, settings: RunSetti
   const languageRows = await queryCounted(
     db,
     ads,
-    cap,
     `SELECT language_constant.id, language_constant.name, language_constant.code FROM language_constant
      WHERE language_constant.code IN (${gaqlList(settings.languages)}) AND language_constant.targetable = true`,
     'languages lookup',
@@ -94,10 +90,9 @@ export async function resolveTargets(db: RunDb, ads: AdsPort, settings: RunSetti
 
   const labels: string[] = [];
   for (const label of settings.labels) {
-    const rows = await queryCounted(db, ads, cap, `SELECT label.resource_name, label.name FROM label WHERE label.name = ${gaqlString(label)} AND label.status = 'ENABLED'`, 'label lookup');
+    const rows = await queryCounted(db, ads, `SELECT label.resource_name, label.name FROM label WHERE label.name = ${gaqlString(label)} AND label.status = 'ENABLED'`, 'label lookup');
     let resource = rows[0]?.label?.resource_name as string | undefined;
     if (!resource) {
-      await spend(db.app, cap, 1, 'label create', db.runId);
       [resource] = await ads.mutate([{ entity: 'label', operation: 'create', resource: { name: label } }]);
       log(`run ${db.runId}: label "${label}" created`);
     }
@@ -135,9 +130,9 @@ export async function speedGate(db: RunDb, settings: RunSettings): Promise<{ ok:
 // ---------- campaigns already in the account ----------
 // Campaign names must be unique among an account's enabled and paused campaigns.
 // Returns the run's campaign names that are already in the account, with their IDs.
-export async function campaignsInAccount(db: RunDb, ads: AdsPort, cap: number, names: string[]): Promise<Map<string, string>> {
+export async function campaignsInAccount(db: RunDb, ads: AdsPort, names: string[]): Promise<Map<string, string>> {
   const wanted = new Set(names);
-  const rows = await queryCounted(db, ads, cap, "SELECT campaign.id, campaign.name FROM campaign WHERE campaign.status != 'REMOVED'", 'campaign names');
+  const rows = await queryCounted(db, ads, "SELECT campaign.id, campaign.name FROM campaign WHERE campaign.status != 'REMOVED'", 'campaign names');
   const found = new Map<string, string>();
   for (const r of rows) if (wanted.has(String(r.campaign.name))) found.set(String(r.campaign.name), String(r.campaign.id));
   return found;
@@ -145,21 +140,20 @@ export async function campaignsInAccount(db: RunDb, ads: AdsPort, cap: number, n
 
 // ---------- preflight ----------
 // Runs once per run before its first upload. Any failure stops the run's uploads; the reason is shown on the run page.
-export async function preflight(db: RunDb, ads: AdsPort, settings: RunSettings, cap: number): Promise<string[]> {
+export async function preflight(db: RunDb, ads: AdsPort, settings: RunSettings): Promise<string[]> {
   const notes: string[] = [];
-  await spend(db.app, cap, 1, 'preflight account', db.runId);
   const [account] = await ads.query('SELECT customer.currency_code, customer.auto_tagging_enabled, customer.descriptive_name FROM customer');
   const currency = account?.customer?.currency_code;
   if (currency !== 'INR') throw new Error(`account currency is ${currency}, expected INR (budgets and CPC caps are entered in rupees)`);
   notes.push(`account "${account?.customer?.descriptive_name}", currency INR`);
   notes.push(account?.customer?.auto_tagging_enabled ? 'auto-tagging is ON (gclid will be added)' : 'auto-tagging is OFF: no gclid on clicks');
 
-  const targets = await resolveTargets(db, ads, settings, cap);
+  const targets = await resolveTargets(db, ads, settings);
   notes.push(`labels, countries and languages found in Google Ads (${await db.get('targets_names')})`);
 
   // No campaign of this run may already exist in the account under the same name.
   if ((await db.get('names_checked')) !== '1') {
-    const clashes = await campaignsInAccount(db, ads, cap, (await db.campaigns()).map((c) => c.name));
+    const clashes = await campaignsInAccount(db, ads, (await db.campaigns()).map((c) => c.name));
     if (clashes.size > 0) {
       const sample = [...clashes.keys()].slice(0, 5).join('", "');
       throw new Error(`${clashes.size} campaign names of this run already exist in the account (e.g. "${sample}"). Google does not allow two campaigns with the same name. Change the name pattern or use "continue" numbering in a new run`);
@@ -174,13 +168,12 @@ export async function preflight(db: RunDb, ads: AdsPort, settings: RunSettings, 
   if (first) {
     const articles = (await db.articlesOf(first.name)).filter((a) => a.copy_status === 'done');
     const plan = campaignOperations(settings.account, first.name, adsFromArticles(articles), settings, targets);
-    await spend(db.app, cap, plan.operations.length, 'preflight validate', db.runId);
     try {
       await ads.mutate(plan.operations, { validateOnly: true });
       notes.push(`validate-only check of "${first.name}" (${plan.operations.length} operations) passed`);
     } catch (error) {
       if (!(error instanceof AdsError)) throw error;
-      if (isQuotaError(error)) throw await googleQuotaExhausted(db.app, error, plan.operations.length, db.runId);
+      if (isQuotaError(error)) throw await googleQuotaExhausted(db.app, error, db.runId);
       // Rejected ads or keywords don't stop the run: the upload leaves them out and reports them.
       // Anything else (campaign, budget, label, ad group settings) does.
       const roles = error.failures.map((f) => (f.index === undefined ? undefined : plan.roles[f.index]));
@@ -192,11 +185,9 @@ export async function preflight(db: RunDb, ads: AdsPort, settings: RunSettings, 
   // 2. Create a test campaign (no ads), read its settings back from Google, then remove it.
   const testName = `Ads Buddy AI preflight test ${new Date().toISOString()}`;
   const testPlan = campaignOperations(settings.account, testName, [], settings, targets);
-  await spend(db.app, cap, testPlan.operations.length, 'preflight test campaign', db.runId);
   const created = await ads.mutate(testPlan.operations);
   const [budgetName, campaignName] = created;
   try {
-    await spend(db.app, cap, 3, 'preflight read back', db.runId);
     const [row] = await ads.query(
       `SELECT campaign.status, campaign.advertising_channel_type, campaign.network_settings.target_google_search,
               campaign.network_settings.target_search_network, campaign.network_settings.target_content_network,
@@ -232,7 +223,6 @@ export async function preflight(db: RunDb, ads: AdsPort, settings: RunSettings, 
     if (problems.length > 0) throw new Error(`test campaign settings are wrong: ${problems.join('; ')}`);
     notes.push('test campaign read back: paused, Search only, Max Clicks CPC cap, budget, presence, locations, languages, labels, tracking suffix: all correct');
   } finally {
-    await spend(db.app, cap, 2, 'preflight cleanup', db.runId);
     await ads.mutate([
       { entity: 'campaign', operation: 'remove', resource: campaignName },
       { entity: 'campaign_budget', operation: 'remove', resource: budgetName },
@@ -253,11 +243,10 @@ function isEnum(value: unknown, name: string): boolean {
 }
 
 // Takes over a campaign of this run that exists in Google Ads but not in our records (created just before a crash).
-async function adoptCampaign(db: RunDb, ads: AdsPort, cap: number, name: string, campaignId: string): Promise<void> {
+async function adoptCampaign(db: RunDb, ads: AdsPort, name: string, campaignId: string): Promise<void> {
   const rows = await queryCounted(
     db,
     ads,
-    cap,
     `SELECT ad_group.id, ad_group_ad.ad.id, ad_group_ad.ad.final_urls FROM ad_group_ad WHERE campaign.id = ${campaignId} AND ad_group_ad.status != 'REMOVED'`,
     'adopt campaign',
   );
@@ -295,9 +284,9 @@ type LeftOut = { url: string; status: 'error' | 'skipped'; error: string };
 // Creates one campaign with all its ad groups, keywords and ads in a single atomic request.
 // If Google rejects specific ads or keywords, they are left out and the rest is sent again. An article is
 // left out only when its ad is rejected or none of its keywords is accepted. Everything left out is reported.
-export async function uploadCampaign(db: RunDb, ads: AdsPort, settings: RunSettings, cap: number, targets: Targets, name: string, existing: Map<string, string>): Promise<void> {
+export async function uploadCampaign(db: RunDb, ads: AdsPort, settings: RunSettings, targets: Targets, name: string, existing: Map<string, string>): Promise<void> {
   const existingId = existing.get(name);
-  if (existingId) return adoptCampaign(db, ads, cap, name, existingId);
+  if (existingId) return adoptCampaign(db, ads, name, existingId);
 
   const articles = await db.articlesOf(name);
   const leftOut: LeftOut[] = articles.filter((a) => a.copy_status !== 'done').map((a) => ({ url: a.url, status: 'skipped' as const, error: `no ad copy: ${a.copy_error ?? 'failed'}` }));
@@ -319,7 +308,6 @@ export async function uploadCampaign(db: RunDb, ads: AdsPort, settings: RunSetti
       return;
     }
     const plan = campaignOperations(settings.account, name, sendable, settings, targets);
-    await spend(db.app, cap, plan.operations.length, 'upload', db.runId, SYNC_RESERVE);
     try {
       const names = await ads.mutate(plan.operations);
       const campaignId = idFromResourceName(names[1]);
@@ -340,7 +328,7 @@ export async function uploadCampaign(db: RunDb, ads: AdsPort, settings: RunSetti
       return;
     } catch (error) {
       if (!(error instanceof AdsError)) throw error;
-      if (isQuotaError(error)) throw await googleQuotaExhausted(db.app, error, plan.operations.length, db.runId);
+      if (isQuotaError(error)) throw await googleQuotaExhausted(db.app, error, db.runId);
       if (isRetryableError(error)) {
         await db.noteCampaignError(name, error.message.slice(0, 500));
         log(`run ${db.runId}: "${name}": temporary error, will try again: ${error.message.slice(0, 200)}`);
@@ -376,18 +364,17 @@ function keywordNotes(adGroup: string, keywords: string[], rejected: Map<string,
 // ---------- top-up ----------
 // Adds ads whose copy arrived after their campaign was uploaded (and their keywords, and any ad group
 // that didn't exist yet) to the existing campaign. Rejected ads and keywords are left out and reported.
-export async function topUpCampaign(db: RunDb, ads: AdsPort, settings: RunSettings, cap: number, name: string): Promise<void> {
+export async function topUpCampaign(db: RunDb, ads: AdsPort, settings: RunSettings, name: string): Promise<void> {
   const campaign = await db.campaign(name);
   if (!campaign?.campaign_id) return;
   let remaining = (await db.articlesOf(name)).filter((a) => a.ad_status === 'skipped' && a.copy_status === 'done');
   if (remaining.length === 0) return;
 
-  const groupRows = await queryCounted(db, ads, cap, `SELECT ad_group.id, ad_group.name FROM ad_group WHERE campaign.id = ${campaign.campaign_id} AND ad_group.status != 'REMOVED'`, 'top-up ad groups');
+  const groupRows = await queryCounted(db, ads, `SELECT ad_group.id, ad_group.name FROM ad_group WHERE campaign.id = ${campaign.campaign_id} AND ad_group.status != 'REMOVED'`, 'top-up ad groups');
   const existingAdGroups = new Map(groupRows.map((r) => [String(r.ad_group.name), String(r.ad_group.id)]));
   const keywordRows = await queryCounted(
     db,
     ads,
-    cap,
     `SELECT ad_group.name, ad_group_criterion.keyword.text FROM ad_group_criterion
      WHERE campaign.id = ${campaign.campaign_id} AND ad_group_criterion.type = 'KEYWORD' AND ad_group_criterion.status != 'REMOVED'`,
     'top-up keywords',
@@ -405,7 +392,6 @@ export async function topUpCampaign(db: RunDb, ads: AdsPort, settings: RunSettin
     remaining = remaining.filter((a) => usable.some((u) => u.url === a.url));
     if (remaining.length === 0) break;
     const plan = topUpOperations(settings.account, campaign.campaign_id, usable, settings, existingAdGroups, existingKeywords);
-    await spend(db.app, cap, plan.operations.length, 'top-up', db.runId, SYNC_RESERVE);
     try {
       const names = await ads.mutate(plan.operations);
       const added: { url: string; adGroupId: string; adId: string }[] = [];
@@ -419,7 +405,7 @@ export async function topUpCampaign(db: RunDb, ads: AdsPort, settings: RunSettin
       return;
     } catch (error) {
       if (!(error instanceof AdsError)) throw error;
-      if (isQuotaError(error)) throw await googleQuotaExhausted(db.app, error, plan.operations.length, db.runId);
+      if (isQuotaError(error)) throw await googleQuotaExhausted(db.app, error, db.runId);
       if (isRetryableError(error)) {
         log(`run ${db.runId}: top-up "${name}": temporary error, will try again: ${error.message.slice(0, 200)}`);
         return;
@@ -444,12 +430,11 @@ export async function topUpCampaign(db: RunDb, ads: AdsPort, settings: RunSettin
 
 // ---------- enable ----------
 // Enables a wave's uploaded campaigns that are not enabled yet.
-export async function enableWave(db: RunDb, ads: AdsPort, settings: RunSettings, cap: number, wave: Wave): Promise<number> {
+export async function enableWave(db: RunDb, ads: AdsPort, settings: RunSettings, wave: Wave): Promise<number> {
   const cid = cleanCustomerId(settings.account);
   const toEnable = (await db.campaigns(wave)).filter((c) => c.status === 'uploaded' && !c.enabled_at && c.campaign_id);
   for (let i = 0; i < toEnable.length; i += 1000) {
     const chunk = toEnable.slice(i, i + 1000);
-    await spend(db.app, cap, chunk.length, 'enable', db.runId);
     await ads.mutate(
       chunk.map((c) => ({
         entity: 'campaign',
@@ -466,7 +451,7 @@ export async function enableWave(db: RunDb, ads: AdsPort, settings: RunSettings,
 // ---------- pause / enable single campaigns ----------
 // Carries out the pause and enable requests set by the dashboard. One campaign Google refuses (for example
 // one removed by hand in Google Ads) does not hold up the others: its request is dropped with the reason.
-export async function applyCampaignRequests(db: RunDb, ads: AdsPort, settings: RunSettings, cap: number): Promise<number> {
+export async function applyCampaignRequests(db: RunDb, ads: AdsPort, settings: RunSettings): Promise<number> {
   const cid = cleanCustomerId(settings.account);
   const todo = await db.campaignsRequested();
   if (todo.length === 0) return 0;
@@ -479,25 +464,23 @@ export async function applyCampaignRequests(db: RunDb, ads: AdsPort, settings: R
   let done = 0;
   for (let i = 0; i < todo.length; i += 1000) {
     const chunk = todo.slice(i, i + 1000);
-    await spend(db.app, cap, chunk.length, 'pause/enable', db.runId);
     try {
       await ads.mutate(chunk.map(operation));
       for (const c of chunk) await record(c);
       done += chunk.length;
     } catch (error) {
       if (!(error instanceof AdsError)) throw error;
-      if (isQuotaError(error)) throw await googleQuotaExhausted(db.app, error, chunk.length, db.runId);
+      if (isQuotaError(error)) throw await googleQuotaExhausted(db.app, error, db.runId);
       if (isRetryableError(error)) return done; // tried again on the next pass
       // The request is all-or-nothing, so find the campaign(s) Google refuses by sending them one at a time.
       for (const c of chunk) {
-        await spend(db.app, cap, 1, 'pause/enable', db.runId);
         try {
           await ads.mutate([operation(c)]);
           await record(c);
           done++;
         } catch (one) {
           if (!(one instanceof AdsError)) throw one;
-          if (isQuotaError(one)) throw await googleQuotaExhausted(db.app, one, 1, db.runId);
+          if (isQuotaError(one)) throw await googleQuotaExhausted(db.app, one, db.runId);
           if (isRetryableError(one)) continue;
           await db.failCampaignRequest(c.name, `could not ${c.requested}: ${one.message.slice(0, 400)}`);
           log(`run ${db.runId}: "${c.name}": could not ${c.requested}: ${one.message.slice(0, 200)}`);
@@ -515,14 +498,13 @@ export async function applyCampaignRequests(db: RunDb, ads: AdsPort, settings: R
 // ---------- remove (delete run with its campaigns) ----------
 // Removes the run's campaigns, and the budget each one has, from the Google Ads account. A campaign that
 // is no longer in the account is skipped. Removed campaigns cannot be restored.
-export async function removeRunCampaigns(db: RunDb, ads: AdsPort, cap: number): Promise<number> {
+export async function removeRunCampaigns(db: RunDb, ads: AdsPort): Promise<number> {
   const ids = (await db.campaigns()).map((c) => c.campaign_id).filter((id): id is string => Boolean(id));
   let removed = 0;
   for (let i = 0; i < ids.length; i += 500) {
     const rows = await queryCounted(
       db,
       ads,
-      cap,
       `SELECT campaign.resource_name, campaign.campaign_budget FROM campaign WHERE campaign.id IN (${ids.slice(i, i + 500).join(', ')}) AND campaign.status != 'REMOVED'`,
       'remove: find campaigns',
     );
@@ -532,11 +514,10 @@ export async function removeRunCampaigns(db: RunDb, ads: AdsPort, cap: number): 
       ...rows.map((r) => ({ entity: 'campaign', operation: 'remove' as const, resource: String(r.campaign.resource_name) })),
       ...rows.filter((r) => r.campaign.campaign_budget).map((r) => ({ entity: 'campaign_budget', operation: 'remove' as const, resource: String(r.campaign.campaign_budget) })),
     ];
-    await spend(db.app, cap, operations.length, 'remove campaigns', db.runId);
     try {
       await ads.mutate(operations);
     } catch (error) {
-      if (error instanceof AdsError && isQuotaError(error)) throw await googleQuotaExhausted(db.app, error, operations.length, db.runId);
+      if (error instanceof AdsError && isQuotaError(error)) throw await googleQuotaExhausted(db.app, error, db.runId);
       throw error;
     }
     removed += rows.length;
@@ -547,18 +528,17 @@ export async function removeRunCampaigns(db: RunDb, ads: AdsPort, cap: number): 
 
 // ---------- sync ----------
 // Reads the status of the run's campaigns and Google's review result for each of its ads.
-export async function sync(db: RunDb, ads: AdsPort, cap: number): Promise<void> {
+export async function sync(db: RunDb, ads: AdsPort): Promise<void> {
   const ids = (await db.campaigns()).map((c) => c.campaign_id).filter((id): id is string => Boolean(id));
   let campaignCount = 0;
   let adCount = 0;
   for (let i = 0; i < ids.length; i += 500) {
     const list = ids.slice(i, i + 500).join(', ');
-    const campaigns = await queryCounted(db, ads, cap, `SELECT campaign.id, campaign.status, campaign.serving_status FROM campaign WHERE campaign.id IN (${list})`, 'sync campaigns');
+    const campaigns = await queryCounted(db, ads, `SELECT campaign.id, campaign.status, campaign.serving_status FROM campaign WHERE campaign.id IN (${list})`, 'sync campaigns');
     for (const r of campaigns) await db.setCampaignServing(String(r.campaign.id), `${statusName(r.campaign.status)} / ${servingName(r.campaign.serving_status)}`);
     const adsRows = await queryCounted(
       db,
       ads,
-      cap,
       `SELECT ad_group_ad.ad.id, ad_group_ad.policy_summary.approval_status, ad_group_ad.policy_summary.review_status,
               ad_group_ad.policy_summary.policy_topic_entries
        FROM ad_group_ad WHERE campaign.id IN (${list}) AND ad_group_ad.status != 'REMOVED'`,

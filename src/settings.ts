@@ -17,7 +17,7 @@ export interface RunSettings {
   review: boolean; // stop for theme confirmation and Approve
   copyRules: string; // empty = the app default
   model: string;
-  speed?: number; // campaigns created per hour, at most; 0 or missing = no speed limit (the daily cap only)
+  speed?: number; // campaigns created per hour, at most; 0 or missing = no speed limit (Google's daily limit only)
 }
 
 // The upload speed choices of the New run form. A run has no default: one must be picked.
@@ -25,7 +25,7 @@ export interface RunSettings {
 export const SPEED_CHOICES = {
   gentle: { label: 'Gentle', adsPerDay: 1000, hint: 'about 1,000 ads a day' },
   steady: { label: 'Steady', adsPerDay: 2000, hint: 'about 2,000 ads a day' },
-  full: { label: 'Full', adsPerDay: 0, hint: 'as fast as the daily cap allows' },
+  full: { label: 'Full', adsPerDay: 0, hint: "as fast as Google's daily limit allows" },
   custom: { label: 'Custom', adsPerDay: 0, hint: 'you type the campaigns per hour' },
 } as const;
 export type SpeedChoice = keyof typeof SPEED_CHOICES;

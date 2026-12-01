@@ -5,7 +5,7 @@ import { AppDb, type CampaignRow, type RunDb, type RunRow } from './db.ts';
 import { readInput, toCsv } from './csv.ts';
 import { reportRows } from './report.ts';
 import { cleanThemes, OTHER_THEME } from './grouping.ts';
-import { dailyCap, DAILY_SYNC_DAYS, STOPPED_STATUS } from './engine.ts';
+import { DAILY_SYNC_DAYS, STOPPED_STATUS } from './engine.ts';
 import { DEFAULT_SETTINGS, MAX_SPEED, SPEED_CHOICES, parseSettings, parseSpeed, settingsToForm, speedFor, speedOf, type RunSettings, type SpeedChoice } from './settings.ts';
 import { listProblems, loadLists, namesOf, type Lists } from './lists.ts';
 import { big, brand, dot, esc, fmtDate, fmtDay, head, icon, kv, metaLine, page, pill, plural, problemsBox, ring, searchBox, settingsFields, showAccount, showDomain, statusChip, statusTone, tile } from './views.ts';
@@ -143,13 +143,6 @@ export function createWeb(app: AppDb, options: WebOptions): Server {
     // ---------- runs list ----------
     const listView = { filter: q('filter'), search: q('q').trim(), pageNumber: Math.max(1, Number(q('page')) || 1), message: q('msg') };
     if (path === '/' && method === 'GET') return send(200, await overviewPage(listView));
-    if (path === '/settings/cap' && method === 'POST') {
-      const form = await readForm(req);
-      const cap = Number((form.cap ?? '').trim());
-      if (!Number.isInteger(cap) || cap < 100 || cap > 15000) return send(400, await overviewPage(listView, `Daily cap: "${form.cap}" is not a whole number from 100 to 15000 (Google's limit for the token is 15,000 a day).`));
-      await app.setSetting('daily_cap', String(cap));
-      return redirect(form.from === 'speed' ? `/speed?msg=${encodeURIComponent(`Daily cap: ${cap.toLocaleString('en-US')} operations.`)}` : '/');
-    }
 
     // ---------- speed ----------
     if (path === '/speed' && method === 'GET') return send(200, await speedPage(q('msg')));
@@ -228,7 +221,7 @@ export function createWeb(app: AppDb, options: WebOptions): Server {
       const input = csv.trim() ? readInput(csv) : { problems: ['Articles: choose a CSV file or paste the rows'], articles: [], skipped: [] };
       for (const p of input.problems) problems.push(`Articles: ${p}`);
       const earlier = problems.length === 0 ? await app.urlsInEarlierRuns(input.articles.map((a) => a.url)) : [];
-      const summary = input.problems.length === 0 ? importSummary(input.articles.length, input.skipped, earlier) + speedSummary(input.articles, settings, await dailyCap(app)) : '';
+      const summary = input.problems.length === 0 ? importSummary(input.articles.length, input.skipped, earlier) + speedSummary(input.articles, settings) : '';
       if (problems.length > 0 || form.step !== 'start') return send(problems.length > 0 ? 400 : 200, runForm(domain.id, domain.name, form, summary, problems, problems.length === 0, lists, ''));
       const runId = await app.createRun(domain.id, name, settings, input.articles, input.skipped);
       log(`run ${runId} created: "${name}" for ${domain.name}, ${input.articles.length} articles, ${input.skipped.length} rows not created`);
@@ -416,10 +409,9 @@ ${tile(
   async function overviewPage(view: { filter: string; search: string; pageNumber: number; message: string }, error = ''): Promise<string> {
     const runs = await app.runs();
     const stats = await app.runStats();
-    const used = await app.opsLast24h();
-    const cap = await dailyCap(app);
-    const quotaUntil = await app.getSetting('google_quota_until');
-    const waitingQuota = quotaUntil && Date.parse(quotaUntil) > Date.now();
+    const quota = await googleLimit();
+    const quotaUntil = quota.until;
+    const waitingQuota = quota.waiting;
     const listsError = (await loadLists(app)) ? '' : await app.getSetting('google_lists_error');
     const none = { articles: 0, copy_done: 0, campaigns: 0, uploaded: 0, enabled: 0 };
     const kindOf = (r: RunRow) => (r.waiting ? 'waiting' : runIsWorking(r.status, r.waiting) ? 'working' : 'done');
@@ -471,7 +463,7 @@ ${
     : tile(`<div class="stack"><div><div class="lbl">Waiting for you</div><div class="title2" style="font-size:20px;margin-top:4px">Nothing</div></div><div class="muted small">Runs that need a confirmation or an approval show here.</div></div>`, 's3')
 }
 ${tile(
-  `${big(used, `Google Ads operations in the last 24 hours, of ${cap.toLocaleString('en-US')}`)}
+  `<div class="lbl">Google's daily limit</div><div class="title2" style="font-size:20px;margin-top:4px">${quota.waiting ? 'Reached' : 'Not reached'}</div><div class="muted small" style="margin-top:4px">${quota.waiting ? `Uploads resume at ${esc(fmtDate(quota.until))}.` : esc(quota.lastText)}</div>
 <p style="margin:10px 0 0"><a href="/speed" class="small" style="font-weight:600">Speed and limits ${icon('arrow', 13)}</a></p>`,
   's3',
 )}
@@ -555,41 +547,53 @@ ${
 }`);
   }
 
-  // Google Ads operations one upload of these articles needs: 1 per ad, 1 per keyword, 1 per ad group, 5 per campaign
-  // (budget, campaign, one country, one language, one label; more countries, languages or labels add a few).
-  function operationsFor(articles: number, keywords: number, adGroups: number, campaigns: number, settings: RunSettings): number {
-    const perCampaign = 2 + settings.countries.length + settings.languages.length + settings.labels.length;
-    return articles + keywords + adGroups + campaigns * perCampaign;
+  // The app does not count operations. Google's own daily limit is the only one: what is known about it is
+  // when Google last refused a request for it, and until when uploads wait.
+  async function googleLimit(): Promise<{ waiting: boolean; until: string; hits: string[]; lastText: string }> {
+    const until = (await app.getSetting('google_quota_until')) ?? '';
+    let hits: string[] = [];
+    try {
+      const saved = JSON.parse((await app.getSetting('google_quota_hits')) ?? '[]');
+      if (Array.isArray(saved)) hits = saved.filter((h) => typeof h === 'string');
+    } catch {
+      hits = [];
+    }
+    const week = hits.filter((h) => Date.now() - Date.parse(h) < 7 * 24 * 3600 * 1000).length;
+    const last = hits[hits.length - 1];
+    const lastText = last ? `Last reached ${fmtDate(last)} (${week === 1 ? 'once' : `${week} times`} in the last 7 days).` : 'Google has not refused a request for it so far.';
+    return { waiting: Boolean(until) && Date.parse(until) > Date.now(), until, hits, lastText };
+  }
+  const GOOGLE_LIMIT_HINT = "This app does not count operations. It uploads until Google refuses a request because the developer token's daily limit is used up (15,000 operations a day on Basic access, shared with every other tool on the token), then waits until the time Google gives and carries on by itself. A refused request creates nothing and is sent again later.";
+  function googleLimitTile(quota: Awaited<ReturnType<typeof googleLimit>>, span: string): string {
+    return tile(
+      `<div class="row between"><h2 style="margin:0">Google's daily limit</h2>${pill(quota.waiting ? 'Reached' : 'Not reached', quota.waiting ? 'warn' : 'ok')}</div>
+<p style="margin:12px 0 0">${quota.waiting ? `Google refused a request because the limit is used up. Uploads resume at <b>${esc(fmtDate(quota.until))}</b>.` : 'Uploads are not held back by it now.'} <span class="muted">${esc(quota.lastText)}</span></p>
+<p class="hint">${GOOGLE_LIMIT_HINT}</p>`,
+      span,
+    );
   }
 
   const days = (n: number) => (n < 1 ? `${Math.max(1, Math.round(n * 24))} hours` : `${n < 10 ? n.toFixed(1) : Math.round(n)} days`);
 
   // After "Check the file": what each speed choice means for this file. All of it is an estimate.
-  function speedSummary(articles: { keywords: string[] }[], settings: RunSettings, cap: number): string {
+  function speedSummary(articles: { keywords: string[] }[], settings: RunSettings): string {
     const adsPerCampaign = settings.adsPerAdGroup * settings.adGroupsPerCampaign;
     const adGroups = Math.ceil(articles.length / settings.adsPerAdGroup);
     const campaigns = Math.max(1, Math.ceil(adGroups / settings.adGroupsPerCampaign));
-    const keywords = articles.reduce((n, a) => n + new Set(a.keywords.map((k) => k.toLowerCase())).size, 0);
-    const operations = operationsFor(articles.length, keywords, adGroups, campaigns, settings);
-    const capDays = operations / cap;
-    const capRate = campaigns / (capDays * 24); // campaigns an hour the daily cap allows
     const row = (label: string, rate: number) => {
-      const real = Math.min(rate || Infinity, capRate);
-      const perDay = Math.min(articles.length, Math.round(real * 24 * (articles.length / campaigns)));
-      return `<tr><td><b>${label}</b></td><td class="num">${rate > 0 ? rate : 'no limit'}</td><td class="num">${perDay.toLocaleString('en-US')}</td><td>${days(campaigns / (real * 24))}${rate > capRate ? ' <span class="muted">(the daily cap is slower than this speed)</span>' : ''}</td></tr>`;
+      const perDay = Math.min(articles.length, Math.round(rate * 24 * (articles.length / campaigns)));
+      return `<tr><td><b>${label}</b></td><td class="num">${rate}</td><td class="num">${perDay.toLocaleString('en-US')}</td><td>${days(campaigns / (rate * 24))}, if Google's daily limit is not reached</td></tr>`;
     };
     return tile(`<h2>What each upload speed means for this file</h2>
-<p class="muted small" style="margin:0 0 10px">Estimate: at least ${campaigns.toLocaleString('en-US')} campaigns of up to ${adsPerCampaign} ads, about ${operations.toLocaleString('en-US')} Google Ads operations (${(operations / articles.length).toFixed(1)} per article). The daily cap of ${cap.toLocaleString('en-US')} operations, shared by all runs, allows about ${capRate.toFixed(1)} campaigns an hour.</p>
+<p class="muted small" style="margin:0 0 10px">Estimate: at least ${campaigns.toLocaleString('en-US')} campaigns of up to ${adsPerCampaign} ads.</p>
 <div class="scroll"><table><thead><tr><th>Choice</th><th class="num">Campaigns an hour</th><th class="num">Ads a day</th><th>Time to upload everything</th></tr></thead><tbody>
-${row('Gentle', speedFor(SPEED_CHOICES.gentle.adsPerDay, adsPerCampaign))}${row('Steady', speedFor(SPEED_CHOICES.steady.adsPerDay, adsPerCampaign))}${row('Full', 0)}</tbody></table></div>`);
+${row('Gentle', speedFor(SPEED_CHOICES.gentle.adsPerDay, adsPerCampaign))}${row('Steady', speedFor(SPEED_CHOICES.steady.adsPerDay, adsPerCampaign))}<tr><td><b>Full</b></td><td class="num">no limit</td><td class="num">as many as Google allows</td><td>Uploads without pause until Google refuses for its daily limit, then waits and carries on</td></tr></tbody></table></div>
+<p class="hint">${GOOGLE_LIMIT_HINT}</p>`);
   }
 
   async function speedPage(message: string, error = ''): Promise<string> {
     const rows = await app.speedRows();
-    const used = await app.opsLast24h();
-    const cap = await dailyCap(app);
-    const quotaUntil = await app.getSetting('google_quota_until');
-    const waitingQuota = quotaUntil && Date.parse(quotaUntil) > Date.now();
+    const quota = await googleLimit();
     // Uploading now: the worker is creating this run's campaigns (not stopped, not waiting for a confirmation or an approval).
     const uploading = (r: (typeof rows)[number]) => r.pending > 0 && !r.stopped && /^Uploading/.test(r.status);
     // Accounts, by their 10 digits.
@@ -600,7 +604,6 @@ ${row('Gentle', speedFor(SPEED_CHOICES.gentle.adsPerDay, adsPerCampaign))}${row(
     }
     const limits = new Map<string, number | undefined>();
     for (const key of accounts.keys()) limits.set(key, await app.accountLimit(key));
-    const opsPerCampaign = (r: (typeof rows)[number]) => (r.campaigns > 0 ? operationsFor(r.articles, r.keywords, r.ad_groups, r.campaigns, r.settings) / r.campaigns : 0);
     const adsPerCampaign = (r: (typeof rows)[number]) => (r.campaigns > 0 ? r.articles / r.campaigns : r.settings.adsPerAdGroup * r.settings.adGroupsPerCampaign);
 
     const accountRows = [...accounts.entries()]
@@ -624,11 +627,10 @@ ${row('Gentle', speedFor(SPEED_CHOICES.gentle.adsPerDay, adsPerCampaign))}${row(
         const key = AppDb.accountKey(r.settings.account);
         const limit = limits.get(key);
         const sharing = Math.max(1, (accounts.get(key) ?? []).filter((x) => uploading(x) || x.id === r.id).length);
-        const per = opsPerCampaign(r);
-        const capRate = per > 0 ? cap / 24 / per : Infinity;
-        const rates: [number, string][] = [[speed > 0 ? speed : Infinity, "the run's speed"], [limit ? limit / sharing : Infinity, sharing > 1 ? `the account's limit, shared by ${sharing} runs` : "the account's limit"], [capRate, 'the daily cap']];
+        const rates: [number, string][] = [[speed > 0 ? speed : Infinity, "the run's speed"], [limit ? limit / sharing : Infinity, sharing > 1 ? `the account's limit, shared by ${sharing} runs` : "the account's limit"]];
         const [rate, by] = rates.sort((x, y) => x[0] - y[0])[0];
-        const finish = r.stopped ? 'stopped' : !uploading(r) ? `not uploading yet; then about ${Number.isFinite(rate) && rate > 0 ? days(r.pending / (rate * 24)) : '?'} <span class="muted">(${by})</span>` : Number.isFinite(rate) && rate > 0 ? `about ${days(r.pending / (rate * 24))} <span class="muted">(${by})</span>` : 'unknown';
+        const left = Number.isFinite(rate) && rate > 0 ? `about ${days(r.pending / (rate * 24))} <span class="muted">(${by})</span>` : `no speed limit: as fast as Google's daily limit allows`;
+        const finish = r.stopped ? 'stopped' : !uploading(r) ? `not uploading yet; then ${left}` : left;
         return `<tr><td><a href="/runs/${r.id}" style="font-weight:600;color:var(--text)">${esc(r.name)}</a><div class="muted small">${esc(showDomain(r.domain_name))} · <span class="num">${esc(showAccount(r.settings.account))}</span> · ${esc(r.status.length > 70 ? `${r.status.slice(0, 70)}…` : r.status)}</div></td>
 <td class="num">${r.pending.toLocaleString('en-US')} of ${r.campaigns.toLocaleString('en-US')}</td><td class="num">${r.last_hour}</td><td class="num">${r.last_day}</td>
 <td><form class="row nowrap" method="post" action="/speed/run"><input type="hidden" name="run_id" value="${r.id}"><input type="text" name="speed" value="${speed > 0 ? speed : ''}" placeholder="no limit" aria-label="Speed of ${esc(r.name)}, campaigns per hour" style="width:110px"><button class="mini">Save</button></form>
@@ -641,18 +643,11 @@ ${row('Gentle', speedFor(SPEED_CHOICES.gentle.adsPerDay, adsPerCampaign))}${row(
     return page(
       'Speed',
       'speed',
-      `${head('Speed', 'How fast campaigns are created in Google Ads: per run, per account, and the daily cap.', '', { icon: 'gauge', eyebrow: `${plural(rows.filter(uploading).length, 'run')} uploading` })}
+      `${head('Speed', 'How fast campaigns are created in Google Ads: per run and per account.', '', { icon: 'gauge', eyebrow: `${plural(rows.filter(uploading).length, 'run')} uploading` })}
 ${message ? `<div class="note ok">${esc(message)}</div>` : ''}${error ? `<div class="note bad">${esc(error)}</div>` : ''}
-${waitingQuota ? `<div class="note warn">Google's daily API limit for the developer token is used up. Uploads resume at ${esc(fmtDate(quotaUntil))}.</div>` : ''}
 <div class="bento">
 ${tile(big(lastHour, 'Campaigns created in the last hour, all runs'), 's3')}${tile(big(lastDay, 'Campaigns created in the last 24 hours'), 's3')}
-${tile(
-  `<div class="row between"><h2 style="margin:0">Google Ads operations, last 24 hours</h2><span class="num" style="font-weight:600">${used.toLocaleString('en-US')} of ${cap.toLocaleString('en-US')}</span></div>
-<div class="bar" role="img" aria-label="${Math.round((100 * used) / cap)} percent of the daily cap used" style="margin-top:14px"><i style="width:${Math.min(100, (100 * used) / cap)}%"></i></div>
-<form class="row" method="post" action="/settings/cap" style="margin-top:14px"><input type="hidden" name="from" value="speed"><label for="cap" style="margin:0">Daily cap</label><input type="text" id="cap" name="cap" value="${cap}" style="width:110px"><button class="mini">Save cap</button></form>
-<p class="hint">Google allows 15,000 operations a day for the developer token, shared with every other tool on it (the display pipeline, the Faith and Kitchen services). This app only counts its own. When the cap is reached, uploads wait and carry on later.</p>`,
-  's6',
-)}
+${googleLimitTile(quota, 's6')}
 ${tile(
   `<h2>Runs with campaigns still to upload</h2>${runRows ? `<div class="scroll"><table><thead><tr><th>Run</th><th class="num">Campaigns to go</th><th class="num">Last hour</th><th class="num">Last 24 h</th><th>Speed (campaigns an hour)</th><th>Time left (estimate)</th></tr></thead><tbody>${runRows}</tbody></table></div>` : '<p class="muted" style="margin:0">No run has campaigns waiting to be uploaded.</p>'}
 <p class="hint">A run never goes faster than its own speed. Campaigns are spaced evenly: 2 an hour is one about every 30 minutes. A change applies within a minute, also while the run uploads. Empty means no speed limit.</p>`,
@@ -881,8 +876,7 @@ ${canDelete ? linkItem(`/runs/${run.id}/delete`, 'trash', 'Delete run', 'Choose 
     if (tab === 'overview') {
       const step = stepOf(run, state, counts, campaigns);
       const progress = progressOf({ articles: counts.articles, copy_done: counts.copy_done, campaigns: counts.campaigns, uploaded: counts.campaigns_uploaded });
-      const used = await app.opsLast24h();
-      const cap = await dailyCap(app);
+      const quota = await googleLimit();
       const steps = STEPS.map((label, i) => `<span class="${i < step ? 'done' : i === step ? 'now' : ''}"><b>${i < step ? icon('check', 11) : i + 1}</b>${label}</span>`).join('');
       const numbers = uploadedAny
         ? `${tile(big(counts.ads_uploaded, 'Ads created'), 's3')}${tile(big(counts.ads_rejected + counts.ads_no_copy, 'Ads not created', counts.ads_rejected + counts.ads_no_copy > 0 ? 'bad' : ''), 's3')}${tile(big(counts.approved, 'Ads approved', counts.approved > 0 ? 'ok' : ''), 's3')}${tile(big(counts.disapproved, 'Ads disapproved', counts.disapproved > 0 ? 'warn' : ''), 's3')}`
@@ -908,12 +902,7 @@ ${tile(
 ${tile(`<div class="stack"><div><div class="lbl">Next step</div><div class="title2">${esc(nextTitle)}</div></div><div class="row">${next.join('')}</div></div>`, next.length > 0 || stopped ? 's5 accent' : 's5')}
 ${numbers}
 ${tile(`<details><summary style="cursor:pointer;color:var(--accent);font-weight:600">Show all numbers</summary><div style="margin-top:8px">${all.map(([label, n]) => kv(label, n.toLocaleString('en-US'))).join('')}</div></details>`, 'tight')}
-${tile(
-  `<div class="row between"><h2 style="margin:0">Google Ads operations, last 24 hours</h2><span class="num" style="font-weight:600">${used.toLocaleString('en-US')} of ${cap.toLocaleString('en-US')}</span></div>
-<div class="bar" role="img" aria-label="${Math.round((100 * used) / cap)} percent of the daily cap used" style="margin-top:14px"><i style="width:${Math.min(100, (100 * used) / cap)}%"></i></div>
-<p class="muted small" style="margin:10px 0 0">Counted across every run. When the cap is reached, uploads wait and carry on later.</p>`,
-  state.preflight_notes ? 's7' : '',
-)}
+${googleLimitTile(quota, state.preflight_notes ? 's7' : '')}
 ${state.preflight_notes ? tile(`<h2 style="margin-bottom:8px">Preflight ${esc(state.preflight ?? '')}</h2><p class="muted small" style="margin:0">${esc(state.preflight_notes)}</p>`, 's5') : ''}
 ${tile(
   campaigns.length === 0
@@ -952,7 +941,7 @@ ${shown.length === 0 ? '<p class="muted" style="margin:12px 14px">No campaign ma
 ${group('Account and naming', [['Ad account', s.account], ['Labels', s.labels.join(', ')], ['Campaign name pattern', s.namePattern], ['Numbering', s.numbering]], 's6')}
 ${group('Bidding and budget', [['Bidding', `Maximize Clicks, max CPC ₹${s.maxCpc}`], ['Daily budget per campaign', `₹${s.budget}`]], 's6')}
 ${group('Targeting', [['Countries (presence)', namesOf(lists?.countries, s.countries, 'Worldwide (no location targeting)')], ['Languages', namesOf(lists?.languages, s.languages)], ['Match type', s.matchType]], 's4')}
-${group('Structure', [['Ads per ad group', String(s.adsPerAdGroup)], ['Ad groups per campaign', String(s.adGroupsPerCampaign)], ['Pilot', s.pilot > 0 ? `${s.pilot} campaigns` : 'none'], ['Upload speed', speedOf(s) > 0 ? `${speedOf(s)} campaigns an hour` : 'no speed limit (daily cap only)']], 's4')}
+${group('Structure', [['Ads per ad group', String(s.adsPerAdGroup)], ['Ad groups per campaign', String(s.adGroupsPerCampaign)], ['Pilot', s.pilot > 0 ? `${s.pilot} campaigns` : 'none'], ['Upload speed', speedOf(s) > 0 ? `${speedOf(s)} campaigns an hour` : "no speed limit (Google's daily limit only)"]], 's4')}
 ${group('Copy and review', [['Model', s.model], ['Copy instructions', s.copyRules || 'default rules'], ['Review before publishing', s.review ? 'yes' : 'no']], 's4')}
 ${tile(
   `<div class="row between"><div style="min-width:0;flex:1"><h2 style="margin:0">Daily sync</h2><p class="muted small" style="margin:4px 0 0">Daily sync of Google's review results: <b>${dailyOn ? 'on' : 'off'}</b>${dailyOn ? ` (once a day, for ${DAILY_SYNC_DAYS} days after the last upload)` : ''}. "Refresh now" works either way.${state.last_sync ? ` Last fetched ${fmtDate(state.last_sync)}.` : ''}</p></div>
@@ -995,7 +984,7 @@ ${tile(
 ${problem ? `<div class="note bad">${esc(problem)}</div>` : ''}
 <p class="muted" style="margin:0">${inAds ? `This run has ${plural(campaigns.length, 'campaign')} and ${plural(ads, 'ad')} in Google Ads account ${esc(run.settings.account)}. Choose what happens to them.` : 'This run has nothing in Google Ads. Deleting it removes it from the dashboard.'}</p>
 <label class="choice"><input type="radio" name="scope" value="record" ${inAds ? '' : 'checked '}required style="margin-top:3px"><span><b>Delete the run only</b><small>${inAds ? 'The campaigns stay in Google Ads exactly as they are (enabled ones keep running). The dashboard forgets this run.' : 'The dashboard forgets this run.'}</small></span></label>
-${inAds ? `<label class="choice"><input type="radio" name="scope" value="remove" required style="margin-top:3px"><span><b>Delete the run and remove its campaigns from Google Ads</b><small>${plural(campaigns.length, 'campaign')} and ${campaigns.length === 1 ? 'its budget' : 'their budgets'} are removed from the account. Removed campaigns cannot be restored. Uses about ${(campaigns.length * 2).toLocaleString('en-US')} Google Ads operations.</small></span></label>` : ''}
+${inAds ? `<label class="choice"><input type="radio" name="scope" value="remove" required style="margin-top:3px"><span><b>Delete the run and remove its campaigns from Google Ads</b><small>${plural(campaigns.length, 'campaign')} and ${campaigns.length === 1 ? 'its budget' : 'their budgets'} are removed from the account. Removed campaigns cannot be restored.</small></span></label>` : ''}
 <div><label for="confirm">Type the run name to confirm</label><input type="text" id="confirm" name="confirm" placeholder="${esc(run.name)}" autocomplete="off" required></div>
 <div class="row end">${back}<button class="danger">${icon('trash')}Delete run</button></div>`,
   'dialog',

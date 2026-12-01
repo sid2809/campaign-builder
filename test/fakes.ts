@@ -91,6 +91,8 @@ export class FakeAds implements AdsPort {
   failAdUrl: string | undefined; // Google rejects the ad with this final URL
   failKeyword: string | undefined; // Google rejects this keyword
   failNext: { kind: 'quota' | 'concurrent' | 'campaign'; times: number } | undefined; // the next N real mutates fail like this
+  // Google's own daily limit: operations still allowed. A request needing more is refused whole (nothing is created).
+  quotaLeft: number | undefined;
   failUpdateOf: string | undefined; // Google refuses to change the campaign with this ID (as for one removed by hand)
   failRemove = false; // Google refuses every remove
   next = 100;
@@ -111,6 +113,10 @@ export class FakeAds implements AdsPort {
       assert.equal(problem, null, `${op.entity} ${op.operation}: ${problem}`);
     }
     this.calls.push({ operations, validateOnly: !!options?.validateOnly });
+    if (this.quotaLeft !== undefined && !options?.validateOnly) {
+      if (operations.length > this.quotaLeft) throw new AdsError([{ index: undefined, message: 'Too many requests. Retry in 600 seconds.', code: 'quota_error.2' }], 'quota');
+      this.quotaLeft -= operations.length;
+    }
     if (this.failNext && this.failNext.times > 0 && !options?.validateOnly) {
       this.failNext.times--;
       if (this.failNext.kind === 'quota') throw new AdsError([{ index: undefined, message: 'Too many requests. Retry in 600 seconds.', code: 'quota_error.2' }], 'quota');

@@ -194,7 +194,7 @@ test('unknown country code: preflight stops the run', async () => {
   assert.equal(ads.live().length, 0);
 });
 
-test('Google quota error: the run waits, no try is used, the refused call is not counted; it carries on after the wait', async () => {
+test('Google quota error: the run waits, no try is used, the rejection is recorded; it carries on after the wait', async () => {
   const { app, ads, db, ticks } = await setup();
   await ticks(2); // copy done, tags sent; the next tick groups, runs the preflight and uploads
   ads.failNext = { kind: 'quota', times: 1 };
@@ -202,6 +202,11 @@ test('Google quota error: the run waits, no try is used, the refused call is not
   assert.match((await db.run()).status, /Google's daily API limit/);
   const until = await app.getSetting('google_quota_until');
   assert.ok(until && Date.parse(until) > Date.now());
+  // Google said "Retry in 600 seconds": the wait is that long, not longer.
+  assert.ok(Date.parse(until!) - Date.now() <= 600_000 && Date.parse(until!) - Date.now() > 590_000);
+  const hits = JSON.parse((await app.getSetting('google_quota_hits'))!);
+  assert.equal(hits.length, 1);
+  assert.ok(Date.now() - Date.parse(hits[0]) < 5000);
   assert.ok((await db.campaigns()).every((c) => c.attempts === 0));
   const before = ads.calls.length;
   await ticks(2);
@@ -371,23 +376,43 @@ test('numbering: "continue" carries on after the domain\'s last number; "restart
   assert.match((await first.app.forRun(thirdId).campaigns())[0].name, /^X .* #0001$/);
 });
 
-test('the daily cap is shared by every run and stops uploads; they continue when it is raised', async () => {
-  const { app, ads, db, deps, ticks, domainId } = await setup();
+test('the app has no cap of its own: uploads go on until Google refuses, every run waits for Google\'s time, then they carry on', async () => {
+  const { app, ads, db, deps, domainId } = await setup();
   const input = readInput(rows());
   const otherId = await app.createRun(domainId, 'Other', { ...SETTINGS, namePattern: 'B {theme} | {number}' }, input.articles, []);
-  await app.setSetting('daily_cap', '150');
+  // A cap saved by an older version is ignored.
+  await app.setSetting('daily_cap', '1');
+  ads.quotaLeft = 60; // Google allows 60 more operations today
   for (let i = 0; i < 6; i++) await tickAll(deps);
-  const used = await app.opsLast24h();
-  assert.ok(used <= 150, `used ${used}`);
-  const all = [...(await db.campaigns()), ...(await app.forRun(otherId).campaigns())];
-  assert.ok(all.some((c) => c.status === 'pending'));
-  assert.match((await db.run()).status + (await app.forRun(otherId).run()).status, /daily API cap 150 reached/);
-  await app.setSetting('daily_cap', '14000');
+  const all = async () => [...(await db.campaigns()), ...(await app.forRun(otherId).campaigns())];
+  const uploaded = (await all()).filter((c) => c.status === 'uploaded');
+  assert.ok(uploaded.length > 0, 'uploads must go on until Google refuses');
+  assert.ok((await all()).some((c) => c.status === 'pending'));
+  // The refused request created nothing, and no campaign lost a try.
+  assert.equal(ads.live().length, uploaded.length);
+  assert.ok((await all()).every((c) => c.attempts === 0));
+  // Both runs wait for the time Google gave; nothing is sent meanwhile.
+  assert.match((await db.run()).status, /^Waiting: Google's daily API limit/);
+  assert.match((await app.forRun(otherId).run()).status, /^Waiting: Google's daily API limit/);
+  const hits = JSON.parse((await app.getSetting('google_quota_hits'))!);
+  assert.ok(hits.length >= 1);
+  const calls = ads.calls.length;
   for (let i = 0; i < 3; i++) await tickAll(deps);
-  const done = [...(await db.campaigns()), ...(await app.forRun(otherId).campaigns())];
+  assert.equal(ads.calls.length, calls, 'no request while waiting');
+  // The wait is over but Google still refuses: wait again, still nothing lost.
+  await app.setSetting('google_quota_until', new Date(Date.now() - 1000).toISOString());
+  await tickAll(deps);
+  assert.ok(JSON.parse((await app.getSetting('google_quota_hits'))!).length > hits.length);
+  assert.ok(Date.parse((await app.getSetting('google_quota_until'))!) > Date.now());
+  assert.equal(ads.live().length, uploaded.length);
+  // Google's limit is free again: everything is uploaded, each campaign once.
+  ads.quotaLeft = undefined;
+  await app.setSetting('google_quota_until', new Date(Date.now() - 1000).toISOString());
+  for (let i = 0; i < 3; i++) await tickAll(deps);
+  const done = await all();
   assert.ok(done.every((c) => c.status === 'uploaded'));
   assert.equal(ads.live().length, done.length);
-  void ticks;
+  assert.equal(new Set(ads.live().map((c) => c.fields.name)).size, done.length);
 });
 
 test('one run\'s error does not stop another run', async () => {
@@ -578,13 +603,12 @@ test('retry failed: an ad Google refused is sent again into its existing campaig
   assert.equal(ads.ads.filter((a) => a.url === article.url).length, 1);
 });
 
-test('delete run, record only: the run is forgotten, Google Ads is untouched, the day\'s operation count is kept', async () => {
+test('delete run, record only: the run is forgotten, Google Ads is untouched', async () => {
   const { app, ads, db, ticks, runId, deps } = await setup();
   await ticks(6);
-  await tickAll(deps); // the first full pass also loads Google's country and language lists (2 operations)
+  await tickAll(deps); // the first full pass also loads Google's country and language lists
   const live = ads.live().length;
-  const opsBefore = await app.opsLast24h();
-  assert.ok(live > 0 && opsBefore > 0);
+  assert.ok(live > 0);
   const mutatesBefore = ads.calls.length;
   await db.set('delete_requested', 'record');
   await tickAll(deps);
@@ -594,7 +618,6 @@ test('delete run, record only: the run is forgotten, Google Ads is untouched, th
   }
   assert.equal(ads.live().length, live);
   assert.equal(ads.calls.length, mutatesBefore, 'nothing may be sent to Google Ads');
-  assert.equal(await app.opsLast24h(), opsBefore);
   await tickAll(deps); // a later pass has nothing to do and does not fail
 });
 
@@ -879,17 +902,86 @@ test('idle check: a speed limit lets the worker exit between campaigns, but not 
   assert.ok(held, 'the worker must say a campaign is due soon');
 });
 
-test('idle check: waiting for the daily cap lets the worker exit; nothing is lost and the upload carries on later', async () => {
-  const { app, db, deps, runId } = await setup();
-  await app.setSetting('daily_cap', '120');
+test('idle check: waiting for Google\'s daily limit lets the worker exit; nothing is lost and the upload carries on later', async () => {
+  const { app, ads, db, deps, runId } = await setup();
+  ads.quotaLeft = 40;
   let idleAt = 0;
   for (let i = 1; i <= 30 && !idleAt; i++) if ((await passAndCheckIdle(deps)).idle) idleAt = i;
   assert.ok(idleAt > 0);
-  assert.match((await app.run(runId))!.status, /^Waiting: daily API cap 120 reached/);
+  assert.match((await app.run(runId))!.status, /^Waiting: Google's daily API limit/);
   const before = (await db.campaigns()).filter((c) => c.status === 'uploaded').length;
   assert.ok((await db.campaigns()).some((c) => c.status === 'pending'));
-  // A day later the operations are no longer counted: the next start of the worker carries on.
-  await app.pool.query('UPDATE ops SET ts = ts - $1', [25 * 3600 * 1000]);
+  // A start of the worker during the wait: one pass, nothing sent.
+  const calls = ads.calls.length;
+  assert.equal((await passAndCheckIdle(deps)).idle, true);
+  assert.equal(ads.calls.length, calls);
+  // The time Google gave has passed and its limit is free: the next start of the worker carries on.
+  ads.quotaLeft = undefined;
+  await app.setSetting('google_quota_until', new Date(Date.now() - 1000).toISOString());
   assert.equal((await passAndCheckIdle(deps)).idle, false);
   assert.ok((await db.campaigns()).filter((c) => c.status === 'uploaded').length > before);
+});
+
+// ---------- recognising Google's refusal ----------
+test('a quota refusal from Google is recognised in every form it can arrive in, with the wait Google gives', async () => {
+  const { toAdsError, isQuotaError, quotaRetrySeconds, isRetryableError } = await import('../src/ads.ts');
+  // The daily operation limit, as the Google Ads API reports it.
+  const daily = toAdsError({ errors: [{ error_code: { quota_error: 2 }, message: 'Too many requests. Retry in 82374 seconds.', details: { quota_error_details: { rate_scope: 3, rate_name: 'Number of operations for basic access', retry_delay: { seconds: 82374 } } } }] });
+  assert.equal(isQuotaError(daily), true);
+  assert.equal(quotaRetrySeconds(daily), 82374);
+  // The same with the code as a name and the wait only in the details.
+  const named = toAdsError({ errors: [{ error_code: { quota_error: 'RESOURCE_EXHAUSTED' }, message: 'Too many requests.', details: { quota_error_details: { retry_delay: { seconds: '286' } } } }] });
+  assert.equal(isQuotaError(named), true);
+  assert.equal(quotaRetrySeconds(named), 286);
+  // A short-term rate limit.
+  const temporary = toAdsError({ errors: [{ error_code: { quota_error: 4 }, message: 'Too many requests. Retry in 12 seconds.' }] });
+  assert.equal(isQuotaError(temporary), true);
+  assert.equal(quotaRetrySeconds(temporary), 12);
+  // A bare gRPC status with no Google Ads details: recognised, and the wait is one hour.
+  const bare = toAdsError({ code: 8, message: 'Resource has been exhausted (e.g. check quota).' });
+  assert.equal(isQuotaError(bare), true);
+  assert.equal(quotaRetrySeconds(bare), 3600);
+  assert.equal(isQuotaError(toAdsError(new Error('8 RESOURCE_EXHAUSTED: Quota exceeded'))), true);
+  // Ordinary faults are not mistaken for it.
+  for (const other of [
+    toAdsError({ errors: [{ error_code: { policy_finding_error: 2 }, message: 'A policy was violated.', location: { field_path_elements: [{ field_name: 'mutate_operations', index: 7 }] } }] }),
+    toAdsError({ errors: [{ error_code: { campaign_error: 9 }, message: 'Duplicate campaign name.' }] }),
+    toAdsError({ errors: [{ error_code: { database_error: 2 }, message: 'Multiple requests were attempting to modify the same resource at once. Retry the request.' }] }),
+    toAdsError(new Error('14 UNAVAILABLE: Connection dropped')),
+  ]) assert.equal(isQuotaError(other), false, other.message);
+  assert.equal(isRetryableError(daily), false);
+});
+
+test('Google refuses in the middle of a run of uploads: campaigns before it stay, the refused one is whole again later, no campaign fails', async () => {
+  const { app, ads, db, ticks } = await setup();
+  await ticks(2);
+  // Enough for the preflight's test campaign and the first real campaign, not the second.
+  const realMutate = ads.mutate.bind(ads);
+  let uploads = 0;
+  ads.mutate = async (operations, options) => {
+    const isUpload = !options?.validateOnly && operations.some((o) => o.entity === 'ad_group_ad');
+    if (isUpload && ++uploads === 2) ads.quotaLeft = 0; // from the second upload on, Google's limit is used up
+    return realMutate(operations, options);
+  };
+  await ticks(1);
+  const first = await db.campaigns();
+  assert.equal(first.filter((c) => c.status === 'uploaded').length, 1);
+  assert.ok(first.filter((c) => c.status === 'pending').length >= 1);
+  assert.ok(first.every((c) => c.status !== 'failed' && c.attempts === 0));
+  assert.equal(ads.live().length, 1);
+  const adsThen = ads.ads.length;
+  // Many passes while Google still refuses after each wait: nothing fails, nothing is created twice.
+  for (let i = 0; i < 5; i++) {
+    await app.setSetting('google_quota_until', new Date(Date.now() - 1000).toISOString());
+    await ticks(1);
+  }
+  assert.ok((await db.campaigns()).every((c) => c.status !== 'failed' && c.attempts === 0));
+  assert.equal(ads.ads.length, adsThen);
+  ads.quotaLeft = undefined;
+  await app.setSetting('google_quota_until', new Date(Date.now() - 1000).toISOString());
+  await ticks(3);
+  const done = await db.campaigns();
+  assert.ok(done.every((c) => c.status === 'uploaded'));
+  assert.equal(ads.live().length, done.length);
+  assert.equal(new Set(ads.ads.map((a) => a.url)).size, ads.ads.length, 'no ad may be created twice');
 });

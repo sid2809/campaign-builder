@@ -42,8 +42,6 @@ export const COPY_MAX_ATTEMPTS = 3; // per article; after that the article is re
 export const COPY_MAX_TOKENS = 4000;
 
 export const UPLOAD_MAX_ATTEMPTS = 3; // per campaign
-export const DEFAULT_DAILY_CAP = 14000; // Basic access is 15,000 operations a day, shared with every tool on the token
-export const SYNC_RESERVE = 40; // operations uploads leave free for the sync
 
 export const WAVES = ['pilot', 'rest'] as const;
 export type Wave = (typeof WAVES)[number];

@@ -9,7 +9,7 @@ import { collectCopyBatches, submitCopyBatch, type BatchClient } from './copy.ts
 import { runGrouping } from './grouping.ts';
 import { AdsError, isQuotaError, type AdsPort } from './ads.ts';
 import { preflight, resolveTargets, campaignsInAccount, uploadCampaign, topUpCampaign, enableWave, applyCampaignRequests, removeRunCampaigns, speedGate, sync, QuotaReached, googleQuotaExhausted } from './upload.ts';
-import { DEFAULT_DAILY_CAP, IDLE_STAY_MINUTES, SYNC_EVERY_HOURS, UPLOAD_MAX_ATTEMPTS, type Wave } from './config.ts';
+import { IDLE_STAY_MINUTES, SYNC_EVERY_HOURS, UPLOAD_MAX_ATTEMPTS, type Wave } from './config.ts';
 import type { RunSettings } from './settings.ts';
 import { ensureLists } from './lists.ts';
 import { log } from './log.ts';
@@ -23,10 +23,6 @@ export interface Deps {
 
 export const DAILY_SYNC_DAYS = 7; // the daily sync runs this long after a run's last upload; "Refresh now" always works
 
-export async function dailyCap(app: AppDb): Promise<number> {
-  const saved = Number(await app.getSetting('daily_cap'));
-  return Number.isInteger(saved) && saved > 0 ? saved : DEFAULT_DAILY_CAP;
-}
 
 export async function tickRun(deps: Deps, runId: number): Promise<void> {
   const db = deps.app.forRun(runId);
@@ -63,21 +59,20 @@ export async function tickRun(deps: Deps, runId: number): Promise<void> {
     await db.setStatus(stopped ? STOPPED_STATUS : `Waiting: Google's daily API limit is used up. Resuming at ${quotaUntil}`);
     return;
   }
-  const cap = await dailyCap(deps.app);
   const ads = deps.adsFor(settings.account);
   try {
-    if (!stopped) await uploads(db, ads, settings, cap);
-    await applyCampaignRequests(db, ads, settings, cap);
+    if (!stopped) await uploads(db, ads, settings);
+    await applyCampaignRequests(db, ads, settings);
     for (const wave of ['pilot', 'rest'] as const) {
       if ((await db.get(`enable_${wave}`)) === 'requested') {
-        await enableWave(db, ads, settings, cap, wave);
+        await enableWave(db, ads, settings, wave);
         await db.set(`enable_${wave}`, 'done');
       }
     }
-    await syncIfDue(db, ads, cap);
+    await syncIfDue(db, ads);
   } catch (error) {
     // Google refused a query or an enable for quota (uploads handle this themselves).
-    if (error instanceof AdsError && isQuotaError(error)) error = await googleQuotaExhausted(deps.app, error, 0, runId);
+    if (error instanceof AdsError && isQuotaError(error)) error = await googleQuotaExhausted(deps.app, error, runId);
     if (error instanceof QuotaReached) {
       await db.setStatus(`Waiting: ${error.message}`);
       log(`run ${runId}: ${error.message}`);
@@ -96,9 +91,9 @@ export const STOPPED_STATUS = 'Stopped by you: nothing more is written or upload
 async function deleteRun(deps: Deps, db: RunDb, settings: RunSettings, request: 'record' | 'remove'): Promise<void> {
   if (request === 'remove' && (await db.campaigns()).some((c) => c.campaign_id)) {
     try {
-      await removeRunCampaigns(db, deps.adsFor(settings.account), await dailyCap(deps.app));
+      await removeRunCampaigns(db, deps.adsFor(settings.account));
     } catch (error) {
-      if (error instanceof AdsError && isQuotaError(error)) error = await googleQuotaExhausted(deps.app, error, 0, db.runId);
+      if (error instanceof AdsError && isQuotaError(error)) error = await googleQuotaExhausted(deps.app, error, db.runId);
       if (error instanceof QuotaReached) {
         await db.setStatus(`Waiting: ${error.message}`); // the delete carries on after the wait
         return;
@@ -121,7 +116,7 @@ async function wavesOn(db: RunDb, settings: RunSettings): Promise<Wave[]> {
   return (await db.get('upload_rest')) === '1' ? ['pilot', 'rest'] : ['pilot'];
 }
 
-async function uploads(db: RunDb, ads: AdsPort, settings: RunSettings, cap: number): Promise<void> {
+async function uploads(db: RunDb, ads: AdsPort, settings: RunSettings): Promise<void> {
   const waves = await wavesOn(db, settings);
   const ready: Record<string, Awaited<ReturnType<RunDb['campaignsToUpload']>>> = {};
   for (const wave of waves) ready[wave] = await db.campaignsToUpload(wave, UPLOAD_MAX_ATTEMPTS);
@@ -131,7 +126,7 @@ async function uploads(db: RunDb, ads: AdsPort, settings: RunSettings, cap: numb
     if ((await db.get('preflight')) === 'failed') return;
     if (!waves.some((w) => ready[w].length > 0)) return; // preflight checks a real campaign, so wait for its copy
     try {
-      const notes = await preflight(db, ads, settings, cap);
+      const notes = await preflight(db, ads, settings);
       await db.set('preflight', 'passed');
       await db.set('preflight_notes', notes.join(' · '));
       log(`run ${db.runId}: preflight passed: ${notes.join(' · ')}`);
@@ -145,7 +140,7 @@ async function uploads(db: RunDb, ads: AdsPort, settings: RunSettings, cap: numb
     }
   }
 
-  const targets = await resolveTargets(db, ads, settings, cap);
+  const targets = await resolveTargets(db, ads, settings);
   // Speed: the run's own speed and its account's limit. When the next campaign is not due yet, the upload
   // waits; when it is, the time is cleared.
   let held: Awaited<ReturnType<typeof speedGate>> | undefined;
@@ -156,7 +151,7 @@ async function uploads(db: RunDb, ads: AdsPort, settings: RunSettings, cap: numb
     const todo = ready[wave];
     if (todo.length === 0) continue;
     // Protects against creating a campaign twice after a crash: a campaign of this run already in the account is taken over.
-    const existing = await campaignsInAccount(db, ads, cap, todo.map((c) => c.name));
+    const existing = await campaignsInAccount(db, ads, todo.map((c) => c.name));
     for (const campaign of todo) {
       // A campaign already in the account (created just before a crash) is only recorded, so it is not held back.
       if (!existing.has(campaign.name)) {
@@ -166,7 +161,7 @@ async function uploads(db: RunDb, ads: AdsPort, settings: RunSettings, cap: numb
           break;
         }
       }
-      await uploadCampaign(db, ads, settings, cap, targets, campaign.name, existing);
+      await uploadCampaign(db, ads, settings, targets, campaign.name, existing);
       await db.set('sync_requested', '1');
       await db.set('last_upload', new Date().toISOString());
     }
@@ -175,14 +170,14 @@ async function uploads(db: RunDb, ads: AdsPort, settings: RunSettings, cap: numb
   // Ads whose copy came after their campaign was uploaded go into the existing campaign.
   for (const wave of waves) {
     for (const campaign of await db.campaignsToTopUp(wave)) {
-      await topUpCampaign(db, ads, settings, cap, campaign.name);
+      await topUpCampaign(db, ads, settings, campaign.name);
       await db.set('sync_requested', '1');
       await db.set('last_upload', new Date().toISOString());
     }
   }
 }
 
-async function syncIfDue(db: RunDb, ads: AdsPort, cap: number): Promise<void> {
+async function syncIfDue(db: RunDb, ads: AdsPort): Promise<void> {
   if (!(await db.campaigns()).some((c) => c.status === 'uploaded')) return;
   const requested = (await db.get('sync_requested')) === '1';
   const lastSync = await db.get('last_sync');
@@ -191,7 +186,7 @@ async function syncIfDue(db: RunDb, ads: AdsPort, cap: number): Promise<void> {
   const dailyOn = (await db.get('daily_sync')) !== 'off';
   const dailyDue = dailyOn && withinDailyWindow && (!lastSync || Date.now() - Date.parse(lastSync) > SYNC_EVERY_HOURS * 3600 * 1000);
   if (!requested && !dailyDue) return;
-  await sync(db, ads, cap);
+  await sync(db, ads);
   await db.set('sync_requested', '0');
 }
 

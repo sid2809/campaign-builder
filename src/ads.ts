@@ -31,9 +31,12 @@ export class AdsError extends Error {
   }
 }
 
-// Google's daily operation limit for the developer token (shared with every tool on that token).
+// Google refused the request because a limit is used up: the developer token's daily operation limit (shared
+// with every tool on that token) or a short-term rate limit. The app has no count of its own, so this is the
+// only thing that makes uploads wait; it is recognised from Google's error code and, as a second net, from
+// the wording, so that a refusal is never mistaken for a fault of the campaign.
 export function isQuotaError(error: AdsError): boolean {
-  return error.failures.some((f) => f.code.startsWith('quota_error')) || /too many requests|RESOURCE_EXHAUSTED/i.test(error.message);
+  return error.failures.some((f) => f.code.startsWith('quota_error')) || /too many requests|RESOURCE_(TEMPORARILY_)?EXHAUSTED|quota (is |has been )?(exhausted|exceeded|used up)|rate limit exceeded/i.test(error.message);
 }
 
 // Seconds Google says to wait ("Retry in 82374 seconds"); 1 hour if it doesn't say.
@@ -109,9 +112,14 @@ export function toAdsError(error: unknown): AdsError {
     let message = String(item?.message ?? 'unknown error');
     const policy = item?.details?.policy_finding_details?.policy_topic_entries;
     if (Array.isArray(policy) && policy.length > 0) message += ` [policy: ${policy.map((p: any) => p.topic).join(', ')}]`;
+    // A quota refusal says how long to wait, in its text ("Retry in 286 seconds") and in its details.
+    const delay = Number(item?.details?.quota_error_details?.retry_delay?.seconds);
+    if (Number.isFinite(delay) && delay > 0 && !/retry in \d+ seconds/i.test(message)) message += ` Retry in ${Math.ceil(delay)} seconds.`;
     failures.push({ index: typeof opElement?.index === 'number' ? opElement.index : undefined, message, code });
   }
-  return new AdsError(failures, raw?.message ?? String(error));
+  // gRPC status 8 is RESOURCE_EXHAUSTED; it can arrive without Google Ads error details.
+  const status = (raw as { code?: unknown })?.code === 8 ? 'RESOURCE_EXHAUSTED: ' : '';
+  return new AdsError(failures, `${status}${raw?.message ?? String(error)}`);
 }
 
 export const idFromResourceName = (name: string) => name.split('/').pop() ?? '';

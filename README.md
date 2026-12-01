@@ -38,7 +38,8 @@ that its test campaign has none.
 - Budgets and CPC caps are in rupees; the preflight stops a run on an account that is not in INR.
 - At most 3 ads per ad group (Google's limit for enabled responsive search ads).
 - Google's daily limit is 15,000 operations per developer token, shared with every other tool on it.
-  The app counts only its own operations against the daily cap set on the Runs page.
+  The app does not count operations and has no cap of its own: it uploads until Google refuses a request for the
+  daily limit, waits until the time Google gives, and carries on. The Speed page shows when that last happened.
 
 ## Run it on Railway
 
@@ -103,7 +104,7 @@ against the Google Ads API message definitions. They never call Google or Anthro
 
 | Button | What it does |
 |---|---|
-| Pause campaigns (More menu), Pause / Enable on a row | The dashboard marks the campaigns; the worker changes them in Google Ads on its next pass (1 operation per campaign). |
+| Pause campaigns (More menu), Pause / Enable on a row | The dashboard marks the campaigns; the worker changes them in Google Ads on its next pass. |
 | Stop run / Resume run | A stopped run writes no ad copy and uploads nothing. Pause, enable and the sync still work for what is already in Google Ads. |
 | Retry failed | Campaigns that were not created, articles with no ad copy, and ads Google refused in an existing campaign get a fresh set of tries. |
 | Duplicate run | Opens New run with the run's settings. |
@@ -113,10 +114,10 @@ The app's name in the pages is Ads Buddy AI. The repo, the package, the session 
 
 ## Upload speed
 
-- Every run has a speed in campaigns per hour, chosen on the New run form (Gentle about 1,000 ads a day, Steady about 2,000, Full = daily cap only, or Custom). There is no default.
+- Every run has a speed in campaigns per hour, chosen on the New run form (Gentle about 1,000 ads a day, Steady about 2,000, Full = no speed limit, only Google's daily limit, or Custom). There is no default.
 - An account can have a limit in campaigns per hour, shared by every run on the account; runs that share it take turns (the run whose last upload is oldest goes first).
 - Up to 60 an hour, campaigns are spaced evenly; above that, a number per minute. The worker passes once a minute, so the real speed is never above the setting and can be slightly below it.
-- Everything is seen and changed on the Speed page, also while a run uploads. The daily cap is set there too.
+- Everything is seen and changed on the Speed page, also while a run uploads. Google's daily limit is shown there too: reached or not, and when uploads resume.
 - The limits cover creating campaigns only. Pause, enable, refresh, delete, late ads and the preflight are not slowed.
 
 ## Display path

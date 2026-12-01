@@ -63,7 +63,7 @@ test('every page needs the password; a wrong password does not sign in', async (
 test('a form posted from another site is refused', async () => {
   const { post, login } = await start();
   await login();
-  const r = await post('/settings/cap', { cap: '5000' }, { origin: 'https://evil.example' });
+  const r = await post('/speed/account', { account: '197-000-0000', limit: '5' }, { origin: 'https://evil.example' });
   assert.equal(r.status, 403);
 });
 
@@ -196,13 +196,17 @@ test('full flow through the dashboard: domain, run with review and pilot, confir
   const again = await post('/runs/new', { speedChoice: 'full', ...RUN_FORM, name: 'Second', review: 'no', domain_id: String(domain.id), csv: 'URL,Title,Keyword\nhttps://example.com/cake-1/,Cake,cake', step: 'check' });
   assert.match(await again.text(), /Warning: 1 URLs are already in an earlier run/);
 
-  // The overview lists the run and the operations used; the cap can be changed.
+  // The overview lists the run. Operations are not counted any more and there is no cap to set.
   const overview = await (await get('/')).text();
   assert.match(overview, /First run/);
-  assert.equal((await post('/settings/cap', { cap: '9000' })).status, 303);
-  assert.equal(await app.getSetting('daily_cap'), '9000');
-  assert.equal((await post('/settings/cap', { cap: '20000' })).status, 400);
-  assert.equal(await app.getSetting('daily_cap'), '9000');
+  assert.match(overview, /Google's daily limit<\/div><div class="title2"[^>]*>Not reached<\/div><div class="muted small"[^>]*>Google has not refused a request for it so far\./);
+  assert.doesNotMatch(overview, /operations in the last 24 hours|Daily cap/i);
+  assert.equal((await post('/settings/cap', { cap: '9000' })).status, 404);
+  assert.equal(await app.getSetting('daily_cap'), undefined);
+  for (const path of ['/', '/speed', runPath, `${runPath}?tab=settings`, '/runs/new']) {
+    const text = await (await get(path)).text();
+    assert.doesNotMatch(text, /daily cap|of 14,000|Save cap|operations, last 24 hours/i, path);
+  }
 });
 
 test('text from the file is shown as text, never as HTML', async () => {
@@ -553,8 +557,11 @@ test('new run: the file can be checked before a speed is chosen, the check shows
   assert.equal(checked.status, 200);
   const text = await checked.text();
   assert.match(text, /What each upload speed means for this file/);
-  // 90 articles, 180 keywords, 30 ad groups, 2 campaigns x 5 = 310 operations; Gentle is 0.93 and Steady 1.85 campaigns an hour at 45 ads.
-  assert.match(text, /at least 2 campaigns of up to 45 ads, about 310 Google Ads operations \(3\.4 per article\)/);
+  // 90 articles, 30 ad groups, 2 campaigns; Gentle is 0.93 and Steady 1.85 campaigns an hour at 45 ads. No operations estimate.
+  assert.match(text, /Estimate: at least 2 campaigns of up to 45 ads\.<\/p>/);
+  assert.doesNotMatch(text, /Google Ads operations \(|daily cap/i);
+  assert.match(text, /<b>Full<\/b><\/td><td class="num">no limit<\/td><td class="num">as many as Google allows<\/td><td>Uploads without pause until Google refuses for its daily limit, then waits and carries on/);
+  assert.match(text, /This app does not count operations\./);
   assert.match(text, /<b>Gentle<\/b><\/td><td class="num">0\.93<\/td>/);
   assert.match(text, /<b>Steady<\/b><\/td><td class="num">1\.85<\/td>/);
   assert.match(text, /<b>Full<\/b><\/td><td class="num">no limit<\/td>/);
@@ -572,7 +579,7 @@ test('new run: the file can be checked before a speed is chosen, the check shows
   assert.equal((await app.runs())[0].settings.speed, 0.5);
 });
 
-test('Speed page: shows every uploading run and account, and sets a run\'s speed, an account\'s limit and the daily cap', async () => {
+test('Speed page: shows every uploading run and account, sets a run\'s speed and an account\'s limit, and shows Google\'s daily limit', async () => {
   const { app, get, post, login, ticks, ads } = await start();
   await login();
   await post('/domains/new', { ...settingsToForm({ ...DEFAULT_SETTINGS, account: '197-000-0000', labels: ['L'] }), name: 'https://example.com/' });
@@ -615,9 +622,19 @@ test('Speed page: shows every uploading run and account, and sets a run\'s speed
   await ticks(2);
   assert.equal(ads.live().length, 8);
   assert.match(await (await get('/speed')).text(), /No run has campaigns waiting to be uploaded/);
-  // The daily cap is set here now.
-  const cap = await post('/settings/cap', { cap: '9000', from: 'speed' });
-  assert.match(decodeURIComponent(cap.headers.get('location')!), /^\/speed\?msg=Daily cap: 9,000 operations\./);
-  assert.match(await (await get('/speed')).text(), /of 9,000<\/span>/);
+  // Google's daily limit: not reached; then Google refuses a request and every page says so, with the time uploads resume.
+  let speed = await (await get('/speed')).text();
+  assert.match(speed, /Google's daily limit<\/h2><span class="pill ok">Not reached<\/span>/);
+  assert.match(speed, /Uploads are not held back by it now\./);
+  assert.doesNotMatch(speed, /Save cap|Daily cap|operations, last 24 hours/);
+  const { googleQuotaExhausted } = await import('../src/upload.ts');
+  const { AdsError } = await import('../src/ads.ts');
+  await googleQuotaExhausted(app, new AdsError([{ index: undefined, message: 'Too many requests. Retry in 7200 seconds.', code: 'quota_error.2' }], 'quota'), 1);
+  speed = await (await get('/speed')).text();
+  assert.match(speed, /Google's daily limit<\/h2><span class="pill warn">Reached<\/span>/);
+  assert.match(speed, /Uploads resume at <b>20\d\d-\d\d-\d\d \d\d:\d\d UTC<\/b>\./);
+  assert.match(speed, /Last reached 20\d\d-\d\d-\d\d \d\d:\d\d UTC \(once in the last 7 days\)\./);
+  assert.match(await (await get('/')).text(), /Google's daily limit<\/div><div class="title2"[^>]*>Reached<\/div><div class="muted small"[^>]*>Uploads resume at 20/);
+  assert.match(await (await get('/runs/1')).text(), /Google's daily limit<\/h2><span class="pill warn">Reached<\/span>/);
   assert.equal((await post('/speed/run', { run_id: '99', speed: '1' })).status, 404);
 });
