@@ -69,21 +69,23 @@ async function worker(): Promise<void> {
   await app.setSetting('worker_mode', exitWhenIdle ? 'scheduled' : 'always');
   log(exitWhenIdle ? 'worker started (EXIT_WHEN_IDLE is on: it exits when there is no work; the cron schedule starts it again)' : 'worker started');
   for (;;) {
+    let more = false; // a run can upload more right now: the next pass follows at once
     try {
       if (exitWhenIdle) {
-        const { idle, reason } = await passAndCheckIdle(deps);
+        const { idle, reason, more: again } = await passAndCheckIdle(deps);
+        more = again;
         if (idle) {
           log(`worker: no work (${reason}). Exiting until the next scheduled start`);
           await app.close();
           process.exit(0);
         }
       } else {
-        await tickAll(deps);
+        more = await tickAll(deps);
       }
     } catch (error) {
       log(`worker error: ${(error as Error).stack ?? error}`);
     }
-    await sleep(TICK_SECONDS);
+    await sleep(more ? 1 : TICK_SECONDS);
   }
 }
 

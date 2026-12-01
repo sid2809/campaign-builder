@@ -9,7 +9,7 @@ import { collectCopyBatches, submitCopyBatch, type BatchClient } from './copy.ts
 import { runGrouping } from './grouping.ts';
 import { AdsError, isQuotaError, type AdsPort } from './ads.ts';
 import { preflight, resolveTargets, campaignsInAccount, uploadCampaign, topUpCampaign, enableWave, applyCampaignRequests, removeRunCampaigns, speedGate, sync, QuotaReached, googleQuotaExhausted } from './upload.ts';
-import { IDLE_STAY_MINUTES, SYNC_EVERY_HOURS, UPLOAD_MAX_ATTEMPTS, type Wave } from './config.ts';
+import { IDLE_STAY_MINUTES, SYNC_WHILE_UPLOADING_MINUTES, UPLOAD_SLICE_SECONDS, SYNC_EVERY_HOURS, UPLOAD_MAX_ATTEMPTS, type Wave } from './config.ts';
 import type { RunSettings } from './settings.ts';
 import { ensureLists } from './lists.ts';
 import { log } from './log.ts';
@@ -19,12 +19,21 @@ export interface Deps {
   batches: BatchClient;
   adsFor(customerId: string): AdsPort;
   listsAccount?: string; // asked first for Google's country and language lists (the MCC)
+  uploadSliceMs?: number; // how long one pass uploads a run's campaigns before it looks at everything else
 }
 
 export const DAILY_SYNC_DAYS = 7; // the daily sync runs this long after a run's last upload; "Refresh now" always works
 
 
-export async function tickRun(deps: Deps, runId: number): Promise<void> {
+// One pass over one run. Returns true when it stopped uploading only because its time for this pass was up
+// and campaigns are still waiting: the next pass should follow at once.
+export async function tickRun(deps: Deps, runId: number): Promise<boolean> {
+  const out = { more: false };
+  await passRun(deps, runId, out);
+  return out.more;
+}
+
+async function passRun(deps: Deps, runId: number, out: { more: boolean }): Promise<void> {
   const db = deps.app.forRun(runId);
   const run = await db.run();
   const settings = run.settings;
@@ -61,7 +70,8 @@ export async function tickRun(deps: Deps, runId: number): Promise<void> {
   }
   const ads = deps.adsFor(settings.account);
   try {
-    if (!stopped) await uploads(db, ads, settings);
+    // Your clicks first (pause or enable one campaign, Enable pilot, Enable rest), so uploads that take long
+    // or have to wait never hold them up.
     await applyCampaignRequests(db, ads, settings);
     for (const wave of ['pilot', 'rest'] as const) {
       if ((await db.get(`enable_${wave}`)) === 'requested') {
@@ -69,7 +79,10 @@ export async function tickRun(deps: Deps, runId: number): Promise<void> {
         await db.set(`enable_${wave}`, 'done');
       }
     }
-    await syncIfDue(db, ads);
+    if (!stopped) out.more = await uploads(db, ads, settings, deps.uploadSliceMs ?? UPLOAD_SLICE_SECONDS * 1000);
+    // In the middle of an upload the statuses are read back only now and then; at its end, always.
+    const lastSync = await db.get('last_sync');
+    if (!out.more || !lastSync || Date.now() - Date.parse(lastSync) > SYNC_WHILE_UPLOADING_MINUTES * 60_000) await syncIfDue(db, ads);
   } catch (error) {
     // Google refused a query or an enable for quota (uploads handle this themselves).
     if (error instanceof AdsError && isQuotaError(error)) error = await googleQuotaExhausted(deps.app, error, runId);
@@ -116,15 +129,21 @@ async function wavesOn(db: RunDb, settings: RunSettings): Promise<Wave[]> {
   return (await db.get('upload_rest')) === '1' ? ['pilot', 'rest'] : ['pilot'];
 }
 
-async function uploads(db: RunDb, ads: AdsPort, settings: RunSettings): Promise<void> {
+// Returns true when it stopped only because its time for this pass was up, with campaigns still waiting.
+async function uploads(db: RunDb, ads: AdsPort, settings: RunSettings, sliceMs: number): Promise<boolean> {
+  const started = Date.now();
+  let tried = 0; // campaigns sent in this pass
+  let done = 0; // of those, created (or their late ads added)
+  let cut = false;
+  const timeUp = () => tried > 0 && Date.now() - started >= sliceMs;
   const waves = await wavesOn(db, settings);
   const ready: Record<string, Awaited<ReturnType<RunDb['campaignsToUpload']>>> = {};
   for (const wave of waves) ready[wave] = await db.campaignsToUpload(wave, UPLOAD_MAX_ATTEMPTS);
 
   // Preflight once, before the run's first upload. A failure stops the run's uploads until "Try again".
   if ((await db.get('preflight')) !== 'passed') {
-    if ((await db.get('preflight')) === 'failed') return;
-    if (!waves.some((w) => ready[w].length > 0)) return; // preflight checks a real campaign, so wait for its copy
+    if ((await db.get('preflight')) === 'failed') return false;
+    if (!waves.some((w) => ready[w].length > 0)) return false; // preflight checks a real campaign, so wait for its copy
     try {
       const notes = await preflight(db, ads, settings);
       await db.set('preflight', 'passed');
@@ -136,7 +155,7 @@ async function uploads(db: RunDb, ads: AdsPort, settings: RunSettings): Promise<
       await db.set('preflight', 'failed');
       await db.set('preflight_notes', (error as Error).message);
       log(`run ${db.runId}: preflight failed: ${(error as Error).message}`);
-      return;
+      return false;
     }
   }
 
@@ -145,7 +164,7 @@ async function uploads(db: RunDb, ads: AdsPort, settings: RunSettings): Promise<
   // waits; when it is, the time is cleared.
   let held: Awaited<ReturnType<typeof speedGate>> | undefined;
   for (const wave of waves) {
-    if (held) break;
+    if (held || cut) break;
     // The rest waits until every pilot campaign is done (uploaded or failed).
     if (wave === 'rest' && (await db.campaigns('pilot')).some((c) => c.status === 'pending')) continue;
     const todo = ready[wave];
@@ -153,6 +172,10 @@ async function uploads(db: RunDb, ads: AdsPort, settings: RunSettings): Promise<
     // Protects against creating a campaign twice after a crash: a campaign of this run already in the account is taken over.
     const existing = await campaignsInAccount(db, ads, todo.map((c) => c.name));
     for (const campaign of todo) {
+      if (timeUp()) {
+        cut = true;
+        break;
+      }
       // A campaign already in the account (created just before a crash) is only recorded, so it is not held back.
       if (!existing.has(campaign.name)) {
         const gate = await speedGate(db, settings);
@@ -161,7 +184,9 @@ async function uploads(db: RunDb, ads: AdsPort, settings: RunSettings): Promise<
           break;
         }
       }
+      tried++;
       await uploadCampaign(db, ads, settings, targets, campaign.name, existing);
+      if ((await db.campaigns(wave)).some((c) => c.name === campaign.name && c.status === 'uploaded')) done++;
       await db.set('sync_requested', '1');
       await db.set('last_upload', new Date().toISOString());
     }
@@ -169,12 +194,21 @@ async function uploads(db: RunDb, ads: AdsPort, settings: RunSettings): Promise<
   await db.set('held', held ? JSON.stringify({ until: new Date(Date.now() + held.waitSeconds * 1000).toISOString(), by: held.by }) : '');
   // Ads whose copy came after their campaign was uploaded go into the existing campaign.
   for (const wave of waves) {
+    if (cut) break;
     for (const campaign of await db.campaignsToTopUp(wave)) {
+      if (timeUp()) {
+        cut = true;
+        break;
+      }
+      tried++;
       await topUpCampaign(db, ads, settings, campaign.name);
+      done++;
       await db.set('sync_requested', '1');
       await db.set('last_upload', new Date().toISOString());
     }
   }
+  // "More at once" only when this pass got something done: a campaign that keeps failing is not sent in a loop.
+  return cut && done > 0;
 }
 
 async function syncIfDue(db: RunDb, ads: AdsPort): Promise<void> {
@@ -229,7 +263,9 @@ async function describe(db: RunDb, settings: RunSettings): Promise<void> {
 }
 
 // One pass over every run that still needs the worker. One run's error never stops the others.
-export async function tickAll(deps: Deps): Promise<void> {
+// Returns true when a run has campaigns it can upload right now: the next pass should follow at once.
+export async function tickAll(deps: Deps): Promise<boolean> {
+  let more = false;
   try {
     const accounts = [deps.listsAccount ?? '', ...(await deps.app.domains()).map((d) => d.defaults.account), ...(await deps.app.runs()).map((r) => r.settings.account)];
     await ensureLists(deps.app, deps.adsFor, accounts);
@@ -244,7 +280,7 @@ export async function tickAll(deps: Deps): Promise<void> {
   const ids = [...new Set([...active.map((r) => r.id), ...requested.rows.map((r) => r.run_id as number)])].sort((a, b) => (lastOf.get(a) ?? 0) - (lastOf.get(b) ?? 0) || a - b);
   for (const id of ids) {
     try {
-      await tickRun(deps, id);
+      if (await tickRun(deps, id)) more = true;
     } catch (error) {
       const message = (error as Error).message ?? String(error);
       // A stopped run stays "Stopped": its error is logged, and tried again on the next pass like any other.
@@ -252,6 +288,7 @@ export async function tickAll(deps: Deps): Promise<void> {
       log(`run ${id}: error: ${(error as Error).stack ?? message}`);
     }
   }
+  return more;
 }
 
 // One pass, then: may the worker exit until its next scheduled start? Only when all of this is true:
@@ -260,24 +297,25 @@ export async function tickAll(deps: Deps): Promise<void> {
 //   - no campaign held back by a speed limit is due within IDLE_STAY_MINUTES.
 // Every start of the worker makes at least one full pass before this is asked, so a wrong "idle" can only
 // delay work until the next scheduled start; it can never stop it.
-export async function passAndCheckIdle(deps: Deps): Promise<{ idle: boolean; reason: string }> {
+export async function passAndCheckIdle(deps: Deps): Promise<{ idle: boolean; reason: string; more: boolean }> {
   let before: string;
   try {
     before = await deps.app.workFingerprint();
   } catch (error) {
-    await tickAll(deps);
-    return { idle: false, reason: `the state could not be read (${(error as Error).message})` };
+    const more = await tickAll(deps);
+    return { idle: false, more, reason: `the state could not be read (${(error as Error).message})` };
   }
-  await tickAll(deps);
+  const more = await tickAll(deps);
+  if (more) return { idle: false, more, reason: 'campaigns are being uploaded' };
   try {
-    if ((await deps.app.workFingerprint()) !== before) return { idle: false, reason: 'the pass made progress or something was asked for' };
+    if ((await deps.app.workFingerprint()) !== before) return { idle: false, more: false, reason: 'the pass made progress or something was asked for' };
     const open = await deps.app.openBatches();
-    if (open > 0) return { idle: false, reason: `${open} model ${open === 1 ? 'batch is' : 'batches are'} out` };
+    if (open > 0) return { idle: false, more: false, reason: `${open} model ${open === 1 ? 'batch is' : 'batches are'} out` };
     const now = Date.now();
     const soon = (await deps.app.heldUntil()).filter((until) => until > now - 60_000 && until <= now + IDLE_STAY_MINUTES * 60_000);
-    if (soon.length > 0) return { idle: false, reason: `a campaign is due at ${new Date(Math.min(...soon)).toISOString().slice(11, 16)} UTC` };
-    return { idle: true, reason: 'nothing changed, no model batch is out, no campaign is due soon' };
+    if (soon.length > 0) return { idle: false, more: false, reason: `a campaign is due at ${new Date(Math.min(...soon)).toISOString().slice(11, 16)} UTC` };
+    return { idle: true, more: false, reason: 'nothing changed, no model batch is out, no campaign is due soon' };
   } catch (error) {
-    return { idle: false, reason: `the state could not be read (${(error as Error).message})` };
+    return { idle: false, more: false, reason: `the state could not be read (${(error as Error).message})` };
   }
 }

@@ -985,3 +985,121 @@ test('Google refuses in the middle of a run of uploads: campaigns before it stay
   assert.equal(ads.live().length, done.length);
   assert.equal(new Set(ads.ads.map((a) => a.url)).size, ads.ads.length, 'no ad may be created twice');
 });
+
+// ---------- clicks before uploads, short passes, cancelling an enable ----------
+test('short passes: a pass uploads for its time, then the next follows at once; the result is the same and the status stays fresh', async () => {
+  const { ads, db, deps, runId } = await setup();
+  deps.uploadSliceMs = 0; // every pass may send one campaign
+  await tickRun(deps, runId);
+  await tickRun(deps, runId);
+  const seen: string[] = [];
+  let passes = 0;
+  let more = true;
+  while (more) {
+    assert.ok(++passes < 40, 'the upload never finished');
+    const before = (await db.campaigns()).filter((c) => c.status === 'uploaded').length;
+    more = await tickRun(deps, runId);
+    const after = (await db.campaigns()).filter((c) => c.status === 'uploaded').length;
+    if (before > 0) assert.ok(after - before <= 1, 'one campaign a pass at most');
+    seen.push((await db.run()).status);
+    if (more) assert.match((await db.run()).status, /^Uploading: \d+ campaigns to go/, 'the status is rewritten after every pass');
+  }
+  const campaigns = await db.campaigns();
+  assert.ok(campaigns.length >= 3 && campaigns.every((c) => c.status === 'uploaded'), seen.join(' | '));
+  assert.ok(passes >= campaigns.length - 1, `${passes} passes for ${campaigns.length} campaigns`);
+  assert.equal(ads.live().length, campaigns.length);
+  assert.equal(new Set(ads.live().map((c) => c.fields.name)).size, campaigns.length, 'no campaign twice');
+  assert.match((await db.run()).status, /^Uploaded \(paused\)/);
+  assert.equal(await tickRun(deps, runId), false, 'nothing left: the worker may rest');
+  // With the usual time for a pass, the same run is uploaded in one pass (these campaigns take no time here).
+  const long = await setup();
+  await long.ticks(3);
+  assert.equal((await long.db.campaigns()).filter((c) => c.status === 'uploaded').length, campaigns.length);
+});
+
+test('short passes: Stop takes effect before the next campaign, and a campaign that keeps failing is not sent in a loop', async () => {
+  const { ads, db, deps, runId } = await setup();
+  deps.uploadSliceMs = 0;
+  await tickRun(deps, runId);
+  await tickRun(deps, runId);
+  assert.equal(await tickRun(deps, runId), true);
+  const live = ads.live().length;
+  assert.ok(live >= 1 && (await db.campaigns()).some((c) => c.status === 'pending'));
+  await db.set('stopped', '1');
+  assert.equal(await tickRun(deps, runId), false);
+  assert.equal(ads.live().length, live, 'nothing is uploaded after Stop');
+  await db.set('stopped', '');
+  // Google keeps refusing the next campaign for a temporary reason: the pass ends, the next one waits its minute.
+  ads.failNext = { kind: 'concurrent', times: 50 };
+  assert.equal(await tickRun(deps, runId), false, 'no progress, so no immediate next pass');
+  assert.equal(ads.live().length, live);
+  ads.failNext = undefined;
+  let guard = 0;
+  while (await tickRun(deps, runId)) assert.ok(++guard < 40);
+  assert.ok((await db.campaigns()).every((c) => c.status === 'uploaded'));
+});
+
+test('clicks before uploads: Enable and a row\'s Pause are carried out while the upload still has campaigns to go or has to wait', async () => {
+  const { ads, db, deps, runId } = await setup();
+  deps.uploadSliceMs = 0;
+  await tickRun(deps, runId);
+  await tickRun(deps, runId);
+  await tickRun(deps, runId);
+  const uploadedFirst = (await db.campaigns()).filter((c) => c.status === 'uploaded');
+  assert.ok(uploadedFirst.length >= 1 && (await db.campaigns()).some((c) => c.status === 'pending'));
+  // "Enable campaigns" in the middle of the upload: the campaigns uploaded so far are enabled in the next pass.
+  await db.set('enable_rest', 'requested');
+  await tickRun(deps, runId);
+  assert.equal(await db.get('enable_rest'), 'done');
+  const enabledIds = new Set(uploadedFirst.map((c) => c.campaign_id));
+  for (const c of ads.live()) {
+    if (enabledIds.has(c.id)) assert.equal(c.fields.status, enums.CampaignStatus.ENABLED, 'uploaded before the click: enabled');
+    else assert.equal(c.fields.status, enums.CampaignStatus.PAUSED, 'uploaded after the click: still paused');
+  }
+  // The upload has to wait (Google's daily limit for creating is used up in this stand-in only for big requests):
+  // a row's Pause is still carried out, because it comes first and is a small request.
+  ads.quotaLeft = 1;
+  await db.requestCampaigns('pause', [uploadedFirst[0].name]);
+  await tickRun(deps, runId);
+  assert.equal(ads.live().find((c) => c.id === uploadedFirst[0].campaign_id)!.fields.status, enums.CampaignStatus.PAUSED);
+  // And when Google's time has not passed yet, nothing at all is sent: the click waits and is done afterwards.
+  await db.requestCampaigns('enable', [uploadedFirst[0].name]);
+  const calls = ads.calls.length;
+  await tickRun(deps, runId);
+  if ((await deps.app.getSetting('google_quota_until')) && Date.parse((await deps.app.getSetting('google_quota_until'))!) > Date.now()) assert.equal(ads.calls.length, calls);
+  ads.quotaLeft = undefined;
+  await deps.app.setSetting('google_quota_until', new Date(Date.now() - 1000).toISOString());
+  await tickRun(deps, runId);
+  assert.equal(ads.live().find((c) => c.id === uploadedFirst[0].campaign_id)!.fields.status, enums.CampaignStatus.ENABLED);
+});
+
+test('clicks before uploads: a run held back by its speed still carries out Enable within one pass', async () => {
+  const { ads, db, ticks } = await setup({ speed: 2 });
+  await ticks(4);
+  assert.match((await db.run()).status, /Next campaign at/);
+  assert.equal(ads.live().length, 1);
+  await db.set('enable_rest', 'requested');
+  await ticks(1);
+  assert.equal(ads.live()[0].fields.status, enums.CampaignStatus.ENABLED);
+  assert.equal(ads.live().length, 1, 'the speed limit still holds the next campaign');
+});
+
+test('an Enable click that was still waiting when this version starts is dropped once; later clicks are kept', async () => {
+  const { app, ads, db, ticks } = await setup();
+  await ticks(6);
+  assert.ok(ads.live().length > 0 && ads.live().every((c) => c.fields.status === enums.CampaignStatus.PAUSED));
+  // As left behind by the version before: the click is stored, the worker never got to it.
+  await db.set('enable_rest', 'requested');
+  await app.pool.query("DELETE FROM app_settings WHERE key = 'queued_enables_dropped'");
+  await app.migrate();
+  assert.equal(await db.get('enable_rest'), '');
+  assert.equal(await app.getSetting('queued_enables_dropped'), '1');
+  await ticks(2);
+  assert.ok(ads.live().every((c) => c.fields.status === enums.CampaignStatus.PAUSED), 'nothing is enabled without a fresh click');
+  // A fresh click survives every later start.
+  await db.set('enable_rest', 'requested');
+  await app.migrate();
+  assert.equal(await db.get('enable_rest'), 'requested');
+  await ticks(1);
+  assert.ok(ads.live().every((c) => c.fields.status === enums.CampaignStatus.ENABLED));
+});

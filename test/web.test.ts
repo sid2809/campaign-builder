@@ -638,3 +638,34 @@ test('Speed page: shows every uploading run and account, sets a run\'s speed and
   assert.match(await (await get('/runs/1')).text(), /Google's daily limit<\/h2><span class="pill warn">Reached<\/span>/);
   assert.equal((await post('/speed/run', { run_id: '99', speed: '1' })).status, 404);
 });
+
+test('cancel enabling: a waiting Enable click can be taken back; the button returns and nothing is enabled', async () => {
+  const { app, get, post, login, ads, ticks } = await start();
+  await login();
+  await post('/domains/new', { ...settingsToForm({ ...DEFAULT_SETTINGS, account: '197-000-0000', labels: ['Ponly Test'] }), name: 'example.com' });
+  const [domain] = await app.domains();
+  const started = await post('/runs/new', { speedChoice: 'full', ...RUN_FORM, pilot: '0', name: 'Cancel me', review: 'no', domain_id: String(domain.id), csv: CSV, step: 'start' });
+  const runPath = started.headers.get('location')!;
+  await ticks(5);
+  assert.ok(ads.live().length > 0);
+  let page = await (await get(runPath)).text();
+  assert.match(page, /value="enable_rest"/);
+  assert.doesNotMatch(page, /value="cancel_enable"/);
+  // Nothing waiting: the cancel changes nothing.
+  assert.match(decodeURIComponent((await post(`${runPath}/action`, { action: 'cancel_enable' })).headers.get('location')!), /Nothing changed: no enabling is waiting/);
+  await post(`${runPath}/action`, { action: 'enable_rest' });
+  page = await (await get(runPath)).text();
+  assert.match(page, /Enabling asked for: done within about a minute/);
+  assert.match(page, /value="cancel_enable"/);
+  assert.doesNotMatch(page, /value="enable_rest"/);
+  const cancelled = await post(`${runPath}/action`, { action: 'cancel_enable' });
+  assert.match(decodeURIComponent(cancelled.headers.get('location')!), /Cancelled: nothing will be enabled until you press Enable again/);
+  await ticks(2);
+  assert.ok(ads.live().every((c) => c.fields.status === 3), 'still paused');
+  page = await (await get(runPath)).text();
+  assert.match(page, /value="enable_rest"/);
+  // Pressed again and not cancelled: enabled on the next pass.
+  await post(`${runPath}/action`, { action: 'enable_rest' });
+  await ticks(1);
+  assert.ok(ads.live().every((c) => c.fields.status === 2));
+});

@@ -192,6 +192,13 @@ export class AppDb {
     await this.tx(async (q) => {
       await q.query('SELECT pg_advisory_xact_lock(4207181)');
       await q.query(SCHEMA);
+      // Once: an "Enable pilot" or "Enable rest" click that was still waiting when clicks began to be carried
+      // out before uploads is dropped, so nothing is enabled without a fresh click. The button shows again.
+      const asked = await q.query("SELECT 1 FROM app_settings WHERE key = 'queued_enables_dropped'");
+      if (asked.rowCount === 0) {
+        const dropped = await q.query("UPDATE run_state SET value = '' WHERE key IN ('enable_pilot', 'enable_rest') AND value = 'requested'");
+        await q.query("INSERT INTO app_settings (key, value) VALUES ('queued_enables_dropped', $1)", [String(dropped.rowCount ?? 0)]);
+      }
     });
   }
 

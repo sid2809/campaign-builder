@@ -68,6 +68,10 @@ Two services from this repo and one Postgres database, in the same project. Both
 
 Run exactly one worker (one replica): two workers would both act on the same runs.
 
+A pass handles your clicks first (pause, enable), then uploads a run's campaigns for about 45 seconds; while campaigns
+are still waiting the next pass follows at once, otherwise a minute later. So the status, Stop and your clicks are
+never more than about a minute behind, also during a big upload.
+
 ### No cost while there is no work (optional)
 
 By default both services run all the time. To stop paying for them while nothing is happening:
@@ -105,6 +109,7 @@ against the Google Ads API message definitions. They never call Google or Anthro
 | Button | What it does |
 |---|---|
 | Pause campaigns (More menu), Pause / Enable on a row | The dashboard marks the campaigns; the worker changes them in Google Ads on its next pass. |
+| Cancel enabling | Shown while an Enable click is waiting for the worker: takes the click back. Nothing is enabled until Enable is pressed again. |
 | Stop run / Resume run | A stopped run writes no ad copy and uploads nothing. Pause, enable and the sync still work for what is already in Google Ads. |
 | Retry failed | Campaigns that were not created, articles with no ad copy, and ads Google refused in an existing campaign get a fresh set of tries. |
 | Duplicate run | Opens New run with the run's settings. |

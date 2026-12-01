@@ -332,6 +332,14 @@ export function createWeb(app: AppDb, options: WebOptions): Server {
         if (!waveReady(wave)) return 'Nothing changed: there are no uploaded campaigns waiting to be enabled.';
         return go(`enable_${wave}`, 'requested', undefined, 'The campaigns will be enabled within a minute.');
       }
+      case 'cancel_enable': {
+        // An "Enable pilot" or "Enable rest" click the worker has not carried out yet is taken back.
+        const waiting = (['pilot', 'rest'] as const).filter((w) => state[`enable_${w}`] === 'requested');
+        if (waiting.length === 0) return 'Nothing changed: no enabling is waiting. If campaigns were already enabled, use Pause campaigns.';
+        for (const w of waiting) await db.set(`enable_${w}`, '');
+        log(`run ${run.id}: ${form.action}`);
+        return 'Cancelled: nothing will be enabled until you press Enable again. Campaigns that are already enabled stay enabled.';
+      }
       case 'pause_all': {
         const count = await db.requestCampaigns('pause');
         if (count === 0) return 'Nothing changed: no campaign of this run is enabled.';
@@ -849,7 +857,9 @@ document.getElementById('run').addEventListener('input', function () {
       if (waveReady('pilot') && state.enable_pilot !== 'requested') next.push(button('enable_pilot', `${icon('play', 14)}Enable pilot`, 'white'));
       if (s.pilot > 0 && cleared && state.grouped === '1' && state.upload_rest !== '1' && campaigns.some((c) => c.wave === 'rest' && c.status === 'pending')) next.push(button('upload_rest', `${icon('up')}Upload rest`, 'white'));
       if (waveReady('rest') && state.enable_rest !== 'requested') next.push(button('enable_rest', `${icon('play', 14)}${s.pilot > 0 ? 'Enable rest' : 'Enable campaigns'}`, 'white'));
-      nextTitle = next.length > 0 ? 'Ready for you' : runIsWorking(run.status, run.waiting) ? 'Nothing needed from you right now' : 'Nothing more to do';
+      const enabling = state.enable_pilot === 'requested' || state.enable_rest === 'requested';
+      if (enabling) next.push(button('cancel_enable', 'Cancel enabling', 'white'));
+      nextTitle = enabling && next.length === 1 ? 'Enabling asked for: done within about a minute' : next.length > 0 ? 'Ready for you' : runIsWorking(run.status, run.waiting) ? 'Nothing needed from you right now' : 'Nothing more to do';
     }
 
     // The "More" menu.

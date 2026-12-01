@@ -58,6 +58,11 @@ export const KITCHEN_COPY_RULES = [
 ].join('\n');
 
 export const TICK_SECONDS = 60;
+// A pass uploads a run's campaigns for about this long, then looks at everything else (your clicks, Stop, the
+// other runs, the status line) and carries on at once. Upload speed is the same; nothing waits for a long pass.
+export const UPLOAD_SLICE_SECONDS = 45;
+// While a run is in the middle of uploading, its statuses are read back from Google at most this often.
+export const SYNC_WHILE_UPLOADING_MINUTES = 10;
 // With EXIT_WHEN_IDLE=1 the worker exits when a pass changed nothing and nothing is due soon; Railway's cron
 // schedule starts it again. A campaign due within this many minutes keeps the worker running (the shortest
 // cron schedule Railway allows is 5 minutes).
