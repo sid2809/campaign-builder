@@ -1,6 +1,9 @@
 import { DEFAULT_MODEL, MATCH_TYPES, MAX_ADS_PER_AD_GROUP, MODELS, type MatchType } from './config.ts';
 
 // Everything one run can set. A domain stores the same shape as its defaults.
+export type KeywordOrder = 'all' | 'main_first';
+export const mainFirst = (settings: { keywordOrder?: KeywordOrder }) => settings.keywordOrder === 'main_first';
+
 export interface RunSettings {
   account: string; // Google Ads account ID under the MCC, e.g. 197-844-9758
   labels: string[]; // one or several
@@ -15,6 +18,10 @@ export interface RunSettings {
   adGroupsPerCampaign: number;
   pilot: number; // campaigns in the pilot; 0 = no pilot
   review: boolean; // stop for theme confirmation and Approve
+  // 'all' (or missing): every keyword goes up with its campaign. 'main_first': only each article's main keyword
+  // (the first in its Keyword cell) goes up with the campaign; the rest are kept in reserve and added once no
+  // run has a campaign left to upload.
+  keywordOrder?: KeywordOrder;
   copyRules: string; // empty = the app default
   model: string;
   speed?: number; // campaigns created per hour, at most; 0 or missing = no speed limit (Google's daily limit only)
@@ -103,6 +110,8 @@ export function parseSettings(form: Record<string, string | undefined>, forRun: 
   if (!model) problems.push('Model: choose one from the list');
   const review = form.review === 'yes' ? true : form.review === 'no' ? false : undefined;
   if (review === undefined) problems.push('Review before publishing: choose yes or no');
+  const keywordOrder: KeywordOrder = form.keywordOrder === 'main_first' ? 'main_first' : 'all';
+  if (form.keywordOrder !== undefined && form.keywordOrder !== 'all' && form.keywordOrder !== 'main_first') problems.push('Keywords: choose "all with the campaign" or "main keyword first"');
   // Upload speed: asked on every run (no default). A domain's defaults carry none.
   let speed = 0;
   if (forRun) {
@@ -130,6 +139,7 @@ export function parseSettings(form: Record<string, string | undefined>, forRun: 
     adGroupsPerCampaign: number('adGroupsPerCampaign', 'Ad groups per campaign', 1, 100, true),
     pilot: number('pilot', 'Pilot campaigns', 0, 100000, true),
     review: review ?? true,
+    keywordOrder,
     copyRules: (form.copyRules ?? '').trim(),
     model: model ?? DEFAULT_MODEL,
     speed,
@@ -152,6 +162,7 @@ export function settingsToForm(s: RunSettings): Record<string, string> {
     adGroupsPerCampaign: String(s.adGroupsPerCampaign),
     pilot: String(s.pilot),
     review: s.review ? 'yes' : 'no',
+    keywordOrder: s.keywordOrder === 'main_first' ? 'main_first' : 'all',
     copyRules: s.copyRules,
     model: s.model,
   };

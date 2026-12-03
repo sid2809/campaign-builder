@@ -10,6 +10,7 @@ import {
   adsFromArticles,
   campaignOperations,
   topUpOperations,
+  reserveOperations,
   idFromResourceName,
   gaqlString,
   isQuotaError,
@@ -20,7 +21,7 @@ import {
   keywordKey,
 } from './ads.ts';
 import { RSA_FINAL_URL_SUFFIX, UPLOAD_MAX_ATTEMPTS, WAVES, type Wave } from './config.ts';
-import { speedOf, type RunSettings } from './settings.ts';
+import { mainFirst, speedOf, type RunSettings } from './settings.ts';
 import { log } from './log.ts';
 
 export class QuotaReached extends Error {}
@@ -167,7 +168,7 @@ export async function preflight(db: RunDb, ads: AdsPort, settings: RunSettings):
   for (const wave of WAVES) first ??= (await db.campaignsToUpload(wave, UPLOAD_MAX_ATTEMPTS))[0];
   if (first) {
     const articles = (await db.articlesOf(first.name)).filter((a) => a.copy_status === 'done');
-    const plan = campaignOperations(settings.account, first.name, adsFromArticles(articles), settings, targets);
+    const plan = campaignOperations(settings.account, first.name, adsFromArticles(articles, new Set(), new Set(), mainFirst(settings)), settings, targets);
     try {
       await ads.mutate(plan.operations, { validateOnly: true });
       notes.push(`validate-only check of "${first.name}" (${plan.operations.length} operations) passed`);
@@ -296,7 +297,7 @@ export async function uploadCampaign(db: RunDb, ads: AdsPort, settings: RunSetti
 
   for (let round = 0; round < 10; round++) {
     // Articles with no keyword left can't be advertised.
-    const adsNow = adsFromArticles(remaining, new Set(rejectedKeywords.keys()), noPaths);
+    const adsNow = adsFromArticles(remaining, new Set(rejectedKeywords.keys()), noPaths, mainFirst(settings));
     for (const ad of adsNow.filter((a) => a.keywords.length === 0)) {
       leftOut.push({ url: ad.url, status: 'error', error: `every keyword was rejected by Google: ${keywordNotes(ad.adGroup, remaining.find((a) => a.url === ad.url)!.keywords, rejectedKeywords)}` });
     }
@@ -361,6 +362,59 @@ function keywordNotes(adGroup: string, keywords: string[], rejected: Map<string,
     .slice(0, 800);
 }
 
+// ---------- reserve keywords ----------
+// Adds the reserve keywords of one uploaded campaign: every keyword of its articles that is not in its ad group
+// yet. One atomic request: all of the campaign's reserve is added, or none. The keywords already in Google Ads
+// are read first, so nothing is added twice (also not after a crash). A keyword Google rejects is left out with
+// the reason and the rest is sent again. Returns true when the campaign's reserve is settled.
+export async function addReserveKeywords(db: RunDb, ads: AdsPort, settings: RunSettings, name: string): Promise<boolean> {
+  const campaign = await db.campaign(name);
+  if (!campaign?.campaign_id) return true;
+  const articles = (await db.articlesOf(name)).filter((a) => a.reserve_status === 'held' && a.ad_status === 'uploaded' && a.ad_group_id);
+  if (articles.length === 0) return true;
+  const urls = articles.map((a) => a.url);
+  try {
+    const rows = await queryCounted(
+      db,
+      ads,
+      `SELECT ad_group.name, ad_group_criterion.keyword.text FROM ad_group_criterion
+       WHERE campaign.id = ${campaign.campaign_id} AND ad_group_criterion.type = 'KEYWORD' AND ad_group_criterion.status != 'REMOVED'`,
+      'reserve keywords',
+    );
+    const existing = new Set(rows.map((r) => `${r.ad_group.name}\u0000${keywordKey(String(r.ad_group_criterion?.keyword?.text ?? ''))}`));
+    const rejected = new Map<string, string>();
+    for (let round = 0; round < 10; round++) {
+      const plan = reserveOperations(settings.account, articles, settings, existing, new Set(rejected.keys()));
+      try {
+        if (plan.operations.length > 0) await ads.mutate(plan.operations);
+        await db.markReserve(urls, 'added', rejected.size > 0 ? `keyword(s) rejected by Google: ${[...rejected].map(([key, reason]) => `${key.split('\u0000')[1]} (${reason})`).join('; ')}`.slice(0, 800) : null);
+        log(`run ${db.runId}: reserve keywords of "${name}": ${plan.operations.length} added, ${rejected.size} rejected`);
+        return true;
+      } catch (error) {
+        if (!(error instanceof AdsError)) throw error;
+        if (isQuotaError(error)) throw error;
+        if (isRetryableError(error)) {
+          log(`run ${db.runId}: reserve keywords of "${name}": temporary error, will try again: ${error.message.slice(0, 200)}`);
+          return false;
+        }
+        const bad = rejections(plan, error);
+        if (!bad || bad.keywords.size === 0) {
+          await db.markReserve(urls, 'failed', error.message.slice(0, 500));
+          log(`run ${db.runId}: reserve keywords of "${name}" failed: ${error.message.slice(0, 300)}`);
+          return true;
+        }
+        for (const [key, reason] of bad.keywords) rejected.set(key, reason);
+        log(`run ${db.runId}: reserve keywords of "${name}": Google rejected ${bad.keywords.size}; sending again`);
+      }
+    }
+    await db.markReserve(urls, 'failed', 'too many rejected keywords');
+    return true;
+  } catch (error) {
+    if (error instanceof AdsError && isQuotaError(error)) throw await googleQuotaExhausted(db.app, error, db.runId);
+    throw error;
+  }
+}
+
 // ---------- top-up ----------
 // Adds ads whose copy arrived after their campaign was uploaded (and their keywords, and any ad group
 // that didn't exist yet) to the existing campaign. Rejected ads and keywords are left out and reported.
@@ -385,7 +439,7 @@ export async function topUpCampaign(db: RunDb, ads: AdsPort, settings: RunSettin
   const noPaths = new Set<string>();
 
   for (let round = 0; round < 10 && remaining.length > 0; round++) {
-    const adsNow = adsFromArticles(remaining, new Set(rejectedKeywords.keys()), noPaths);
+    const adsNow = adsFromArticles(remaining, new Set(rejectedKeywords.keys()), noPaths, mainFirst(settings));
     // An article needs at least one keyword in its ad group: a new one, or one already there.
     const usable = adsNow.filter((a) => a.keywords.length > 0);
     for (const ad of adsNow.filter((a) => a.keywords.length === 0)) leftOut.push({ url: ad.url, error: 'every keyword was rejected by Google' });

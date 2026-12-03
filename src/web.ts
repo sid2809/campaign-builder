@@ -6,7 +6,7 @@ import { readInput, toCsv } from './csv.ts';
 import { reportRows } from './report.ts';
 import { cleanThemes, OTHER_THEME } from './grouping.ts';
 import { DAILY_SYNC_DAYS, STOPPED_STATUS } from './engine.ts';
-import { DEFAULT_SETTINGS, MAX_SPEED, SPEED_CHOICES, parseSettings, parseSpeed, settingsToForm, speedFor, speedOf, type RunSettings, type SpeedChoice } from './settings.ts';
+import { DEFAULT_SETTINGS, MAX_SPEED, SPEED_CHOICES, mainFirst, parseSettings, parseSpeed, settingsToForm, speedFor, speedOf, type RunSettings, type SpeedChoice } from './settings.ts';
 import { listProblems, loadLists, namesOf, type Lists } from './lists.ts';
 import { big, brand, dot, esc, fmtDate, fmtDay, head, icon, kv, metaLine, page, pill, plural, problemsBox, ring, searchBox, settingsFields, showAccount, showDomain, statusChip, statusTone, tile } from './views.ts';
 import { log } from './log.ts';
@@ -378,6 +378,22 @@ export function createWeb(app: AppDb, options: WebOptions): Server {
         if (!turnOff) await db.setFinished(false);
         log(`run ${run.id}: daily sync ${turnOff ? 'off' : 'on'}`);
         return turnOff ? 'Daily sync is off for this run. "Refresh now" still works.' : 'Daily sync is on for this run.';
+      }
+      case 'reserve_now': {
+        if (stopped) return 'Nothing changed: the run is stopped. Resume it first.';
+        if (state.reserve_now === '1') return 'Nothing changed: this run\'s reserve keywords are already set to be added now.';
+        if ((await db.campaignsWithReserve()).length === 0) return 'Nothing changed: no uploaded campaign of this run has reserve keywords to add.';
+        return go('reserve_now', '1', undefined, 'This run\'s reserve keywords will be added now, without waiting for the other runs\' campaigns. Its own campaigns still go first.');
+      }
+      case 'reserve_auto':
+        if (state.reserve_now !== '1') return 'Nothing changed: this run\'s reserve keywords are already on automatic.';
+        return go('reserve_now', '', undefined, 'Back to automatic: the reserve keywords still to add wait until every run\'s campaigns are uploaded.');
+      case 'reserve_retry': {
+        const count = await db.retryReserve();
+        if (count === 0) return 'Nothing changed: no reserve keywords have failed.';
+        await db.setFinished(false);
+        log(`run ${run.id}: reserve_retry (${count} articles)`);
+        return `Trying again: the reserve keywords of ${plural(count, 'article')}.`;
       }
       case 'retry_preflight':
         if (state.preflight !== 'failed') return 'Nothing changed: the preflight has not failed.';
@@ -903,6 +919,27 @@ ${canDelete ? linkItem(`/runs/${run.id}/delete`, 'trash', 'Delete run', 'Choose 
         ['Ads approved', counts.approved],
         ['Ads disapproved', counts.disapproved],
       ] as [string, number][];
+      // Reserve keywords ("main keyword first" runs only).
+      let reserveTile = '';
+      if (mainFirst(s)) {
+        const r = await db.reserveCounts();
+        const ready = (await db.campaignsWithReserve()).length;
+        const others = (await app.runsWithCampaignsLeft());
+        const total = r.keywordsHeld + r.keywordsAdded;
+        let line: string;
+        if (total === 0) line = 'No article of this run has more than one keyword, so there is nothing in reserve.';
+        else if (r.held === 0 && r.failed === 0) line = 'Every reserve keyword has been sent to Google Ads.';
+        else if (stopped) line = 'The run is stopped: nothing is added until you resume.';
+        else if (state.reserve_now === '1') line = ready > 0 ? `Being added now, for ${plural(ready, 'uploaded campaign')}, without waiting for other runs. This run's own campaigns still go first.` : 'Set to "add now": they are added as soon as their campaigns are uploaded.';
+        else if (others.length > 0) line = `Waiting until every run's campaigns are uploaded. Still to upload: ${others.slice(0, 3).map((o) => `"${o.name}" (${o.left === null ? 'not laid out yet' : plural(o.left, 'campaign')})`).join(', ')}${others.length > 3 ? ` and ${others.length - 3} more` : ''}.`;
+        else if (ready > 0) line = `Every run's campaigns are uploaded. Being added, oldest run first: ${plural(ready, 'campaign')} of this run to go.`;
+        else line = 'Their ads are not in Google Ads, so they cannot be added (see the report).';
+        const buttons = deleting || total === 0 ? '' : `${state.reserve_now === '1' ? button('reserve_auto', 'Back to automatic', 'quiet') : ready > 0 && others.length > 0 ? button('reserve_now', 'Add reserve keywords now', 'quiet') : ''}${r.failed > 0 ? button('reserve_retry', 'Retry failed', 'quiet') : ''}`;
+        reserveTile = tile(
+          `<div class="row between"><div style="min-width:0;flex:1"><h2 style="margin:0">Reserve keywords</h2><p style="margin:6px 0 0"><b>${r.keywordsAdded.toLocaleString('en-US')}</b> of ${total.toLocaleString('en-US')} added${r.failed > 0 ? `, <b style="color:var(--bad)">${plural(r.failed, 'article')} failed</b>` : ''}</p><p class="muted small" style="margin:4px 0 0">${esc(line)}</p></div><div class="row">${buttons}</div></div>`,
+          '',
+        );
+      }
       content = `<div class="bento">
 ${tile(
   `<div class="row" style="gap:24px">${ring(progress.percent)}<div style="min-width:0;flex:1"><div class="lbl">${step >= STEPS.length ? 'All steps done' : `Step ${step + 1} of ${STEPS.length}: ${STEPS[step]}`}</div><div style="margin-top:6px">${statusChip(run.status, run.waiting)}</div>${run.status.length > 90 ? `<p class="small muted" style="margin:8px 0 0">${esc(run.status)}</p>` : ''}<div class="muted" style="margin-top:8px">${esc(progress.text)}</div></div></div>
@@ -912,6 +949,7 @@ ${tile(
 ${tile(`<div class="stack"><div><div class="lbl">Next step</div><div class="title2">${esc(nextTitle)}</div></div><div class="row">${next.join('')}</div></div>`, next.length > 0 || stopped ? 's5 accent' : 's5')}
 ${numbers}
 ${tile(`<details><summary style="cursor:pointer;color:var(--accent);font-weight:600">Show all numbers</summary><div style="margin-top:8px">${all.map(([label, n]) => kv(label, n.toLocaleString('en-US'))).join('')}</div></details>`, 'tight')}
+${reserveTile}
 ${googleLimitTile(quota, state.preflight_notes ? 's7' : '')}
 ${state.preflight_notes ? tile(`<h2 style="margin-bottom:8px">Preflight ${esc(state.preflight ?? '')}</h2><p class="muted small" style="margin:0">${esc(state.preflight_notes)}</p>`, 's5') : ''}
 ${tile(
@@ -950,7 +988,7 @@ ${shown.length === 0 ? '<p class="muted" style="margin:12px 14px">No campaign ma
       content = `<div class="bento">
 ${group('Account and naming', [['Ad account', s.account], ['Labels', s.labels.join(', ')], ['Campaign name pattern', s.namePattern], ['Numbering', s.numbering]], 's6')}
 ${group('Bidding and budget', [['Bidding', `Maximize Clicks, max CPC ₹${s.maxCpc}`], ['Daily budget per campaign', `₹${s.budget}`]], 's6')}
-${group('Targeting', [['Countries (presence)', namesOf(lists?.countries, s.countries, 'Worldwide (no location targeting)')], ['Languages', namesOf(lists?.languages, s.languages)], ['Match type', s.matchType]], 's4')}
+${group('Targeting', [['Countries (presence)', namesOf(lists?.countries, s.countries, 'Worldwide (no location targeting)')], ['Languages', namesOf(lists?.languages, s.languages)], ['Match type', s.matchType], ['Keywords', mainFirst(s) ? 'main keyword first, the rest in reserve' : 'all with the campaign']], 's4')}
 ${group('Structure', [['Ads per ad group', String(s.adsPerAdGroup)], ['Ad groups per campaign', String(s.adGroupsPerCampaign)], ['Pilot', s.pilot > 0 ? `${s.pilot} campaigns` : 'none'], ['Upload speed', speedOf(s) > 0 ? `${speedOf(s)} campaigns an hour` : "no speed limit (Google's daily limit only)"]], 's4')}
 ${group('Copy and review', [['Model', s.model], ['Copy instructions', s.copyRules || 'default rules'], ['Review before publishing', s.review ? 'yes' : 'no']], 's4')}
 ${tile(

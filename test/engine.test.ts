@@ -686,8 +686,10 @@ test('display path: every new ad carries it, it is in the report, and an ad Goog
   assert.ok(ads.ads.every((a) => a.path1 === P[0] && a.path2 === P[1]));
   assert.deepEqual((await db.allArticles())[0].paths, P);
   const report = await reportRows(db);
-  assert.equal(report[0].at(-1), 'Display path');
-  assert.equal(report[1].at(-1), P.join('/'));
+  assert.equal(report[0].at(-2), 'Display path');
+  assert.equal(report[1].at(-2), P.join('/'));
+  assert.equal(report[0].at(-1), 'Reserve keywords');
+  assert.equal(report[1].at(-1), '', 'a run with all keywords at once has nothing in reserve');
   assert.ok(report.every((r) => r.length === report[0].length));
 });
 
@@ -1102,4 +1104,298 @@ test('an Enable click that was still waiting when this version starts is dropped
   assert.equal(await db.get('enable_rest'), 'requested');
   await ticks(1);
   assert.ok(ads.live().every((c) => c.fields.status === enums.CampaignStatus.ENABLED));
+});
+
+
+// ---------- main keyword first, the rest in reserve ----------
+const MAIN_FIRST = { keywordOrder: 'main_first' as const };
+const mainOf = (i: number) => {
+  const kind = i >= 28 ? 'pasta' : i % 2 === 0 ? 'chicken' : 'cake';
+  return `${kind} recipe ${Math.floor(i / 6)} v${i}`;
+};
+const allUp = async (db: { campaigns(): Promise<{ status: string }[]> }) => {
+  const campaigns = await db.campaigns();
+  return campaigns.length > 0 && campaigns.every((c) => c.status === 'uploaded');
+};
+const reserveOnly = (ads: FakeAds, from = 0) => ads.calls.slice(from).filter((c) => !c.validateOnly && c.operations.length > 0 && c.operations.every((o) => o.entity === 'ad_group_criterion' && o.operation === 'create'));
+const noKeywordTwice = (ads: FakeAds) => {
+  const keys = ads.keywords.map((k) => `${k.adGroupId} ${k.text}`);
+  assert.equal(new Set(keys).size, keys.length, 'no keyword twice in an ad group');
+};
+
+test('main keyword first: each campaign goes up with one keyword per article, the first in its cell; the rest is kept', async () => {
+  const { ads, db, ticks } = await setup(MAIN_FIRST);
+  // Stop after the uploads: the reserve step is looked at in the next tests.
+  for (let i = 0; i < 12 && !(await allUp(db)); i++) await ticks(1);
+  assert.ok(await allUp(db));
+  const articles = await db.allArticles();
+  assert.equal(ads.ads.length, 30);
+  assert.ok(articles.every((a) => a.reserve_status !== null), 'every article with two keywords has one in reserve');
+  // Whatever the reserve step did since, every article's main keyword is in its ad group.
+  for (const a of articles) assert.ok(ads.keywords.some((k) => k.adGroupId === a.ad_group_id && k.text === mainOf(a.row_index)), `main keyword of ${a.url}`);
+  noKeywordTwice(ads);
+});
+
+test('main keyword first: with every campaign uploaded the reserve is added on its own, every keyword once, and only then is the run done', async () => {
+  const { ads, db, ticks } = await setup(MAIN_FIRST);
+  let sawMainOnly = false;
+  for (let i = 0; i < 20; i++) {
+    await ticks(1);
+    const campaigns = await db.campaigns();
+    if (campaigns.length > 0 && campaigns.some((c) => c.status === 'pending')) {
+      // While a campaign is still to upload, not one reserve keyword is in Google Ads.
+      assert.ok(ads.keywords.every((k) => !k.text.startsWith('easy ')), 'reserve keyword sent before the campaigns were done');
+      sawMainOnly = sawMainOnly || ads.keywords.length > 0;
+    }
+  }
+  const articles = await db.allArticles();
+  assert.ok(articles.every((a) => a.reserve_status === 'added'));
+  assert.equal(ads.keywords.length, 60, 'all 60 keywords of the file are in Google Ads');
+  noKeywordTwice(ads);
+  for (const a of articles) for (const k of a.keywords) assert.ok(ads.keywords.some((x) => x.adGroupId === a.ad_group_id && x.text === k.toLowerCase()));
+  assert.doesNotMatch((await db.run()).status, /Reserve keywords/);
+  const report = await reportRows(db);
+  assert.ok(report.slice(1).every((r) => r.at(-1) === 'Added'));
+  // Nothing more is sent afterwards.
+  const calls = ads.calls.length;
+  await ticks(3);
+  assert.equal(ads.keywords.length, 60);
+  assert.equal(reserveOnly(ads, calls).length, 0);
+});
+
+test('main keyword first: the reserve waits while ANY run has a campaign to upload (also one waiting for "Upload rest"), and the status says which', async () => {
+  const { app, ads, db, deps, domainId } = await setup(MAIN_FIRST);
+  const input = readInput(rows());
+  const otherId = await app.createRun(domainId, 'Second list', { ...SETTINGS, namePattern: 'B {theme} | {number}', pilot: 1 }, input.articles, []);
+  const other = app.forRun(otherId);
+  for (let i = 0; i < 12; i++) await tickAll(deps);
+  assert.ok((await db.campaigns()).every((c) => c.status === 'uploaded'));
+  const left = (await other.campaigns()).filter((c) => c.status === 'pending').length;
+  assert.ok(left > 0, 'the second run waits for "Upload rest"');
+  assert.ok((await db.allArticles()).every((a) => a.reserve_status === 'held'));
+  const mine = new Set((await db.allArticles()).map((a) => a.ad_group_id));
+  assert.equal(ads.keywords.filter((k) => mine.has(k.adGroupId)).length, 30, 'the first run has its 30 main keywords in Google Ads and nothing else');
+  assert.equal(reserveOnly(ads).length, 0);
+  const run = await db.run();
+  assert.match(run.status, /Reserve keywords: \d+ campaigns to go, waiting until every run's campaigns are uploaded \(run "Second list": \d+ campaigns? to upload\)/);
+  assert.equal(run.finished, false);
+  // Enabled long ago and past the daily sync window: the run would be done, but its reserve keeps it open.
+  const longAgo = async () => {
+    await app.pool.query('UPDATE campaigns SET enabled_at = now() WHERE run_id = $1', [db.runId]);
+    await db.set('last_upload', new Date(Date.now() - 30 * 24 * 3600 * 1000).toISOString());
+    await db.set('daily_sync', 'off');
+  };
+  await longAgo();
+  await tickAll(deps);
+  assert.equal((await db.run()).finished, false, 'a run with reserve keywords to add is not done');
+  // The second run's campaigns go up: the reserve follows without a click.
+  await other.set('upload_rest', '1');
+  for (let i = 0; i < 12; i++) await tickAll(deps);
+  assert.ok((await other.campaigns()).every((c) => c.status === 'uploaded'));
+  assert.ok((await db.allArticles()).every((a) => a.reserve_status === 'added'));
+  assert.equal(ads.keywords.length, 120);
+  noKeywordTwice(ads);
+  await longAgo();
+  await tickAll(deps);
+  assert.equal((await db.run()).finished, true, 'with the reserve added the run is done');
+});
+
+test('main keyword first: a run that is not laid out yet, or stopped with campaigns to go, also holds the reserve back; a failed campaign does not', async () => {
+  const { app, ads, db, deps, domainId } = await setup(MAIN_FIRST);
+  const input = readInput(rows());
+  const reviewId = await app.createRun(domainId, 'Review list', { ...SETTINGS, namePattern: 'B {theme} | {number}', review: true }, input.articles, []);
+  const review = app.forRun(reviewId);
+  for (let i = 0; i < 10; i++) await tickAll(deps);
+  assert.ok(await allUp(db));
+  assert.equal((await review.run()).waiting, 'themes');
+  assert.ok((await db.allArticles()).every((a) => a.reserve_status === 'held'));
+  assert.match((await db.run()).status, /run "Review list": not laid out yet/);
+  assert.equal(reserveOnly(ads).length, 0);
+  // That run is deleted (record only): it no longer counts.
+  await review.set('delete_requested', 'record');
+  const stoppedId = await app.createRun(domainId, 'Stopped list', { ...SETTINGS, namePattern: 'C {theme} | {number}', pilot: 1 }, input.articles, []);
+  const stoppedRun = app.forRun(stoppedId);
+  for (let i = 0; i < 10; i++) await tickAll(deps);
+  assert.ok((await stoppedRun.campaigns()).some((c) => c.status === 'pending'));
+  await stoppedRun.set('upload_rest', '1');
+  await stoppedRun.set('stopped', '1');
+  for (let i = 0; i < 6; i++) await tickAll(deps);
+  assert.ok((await stoppedRun.campaigns()).some((c) => c.status === 'pending'));
+  assert.ok((await db.allArticles()).every((a) => a.reserve_status === 'held'), 'held while the other run is stopped with campaigns to go');
+  assert.match((await db.run()).status, /run "Stopped list": \d+ campaigns? to upload/);
+  // Its campaigns fail for good: they no longer hold anything back.
+  await app.pool.query("UPDATE campaigns SET status = 'failed', error = 'test' WHERE run_id = $1 AND status = 'pending'", [stoppedId]);
+  for (let i = 0; i < 6; i++) await tickAll(deps);
+  assert.ok((await db.allArticles()).every((a) => a.reserve_status === 'added'));
+  noKeywordTwice(ads);
+});
+
+test('main keyword first: "add now" on a run adds its reserve without waiting for other runs; back to automatic waits again', async () => {
+  const { app, ads, db, deps, domainId } = await setup(MAIN_FIRST);
+  const input = readInput(rows());
+  const otherId = await app.createRun(domainId, 'Second list', { ...SETTINGS, namePattern: 'B {theme} | {number}', pilot: 1 }, input.articles, []);
+  for (let i = 0; i < 12; i++) await tickAll(deps);
+  assert.ok((await db.allArticles()).every((a) => a.reserve_status === 'held'));
+  const firstCampaign = (await db.campaignsWithReserve())[0].name;
+  ads.quotaLeft = (await db.articlesOf(firstCampaign)).length; // room for the first campaign's reserve only
+  await db.set('reserve_now', '1');
+  await tickAll(deps);
+  const added = (await db.allArticles()).filter((a) => a.reserve_status === 'added').length;
+  assert.equal(added, (await db.articlesOf(firstCampaign)).length, 'the first campaign\'s reserve is added now');
+  assert.ok(added < 30);
+  // Back to automatic: the rest waits for the other run again, however much Google allows.
+  ads.quotaLeft = undefined;
+  await app.setSetting('google_quota_until', new Date(Date.now() - 1000).toISOString());
+  await db.set('reserve_now', '');
+  for (let i = 0; i < 4; i++) await tickAll(deps);
+  assert.equal((await db.allArticles()).filter((a) => a.reserve_status === 'added').length, added);
+  assert.ok((await app.forRun(otherId).campaigns()).some((c) => c.status === 'pending'));
+  noKeywordTwice(ads);
+});
+
+test('main keyword first: Google refuses in the middle of the reserve: a campaign\'s reserve is added whole or not at all, and it carries on after the wait', async () => {
+  const { app, ads, db, deps, domainId } = await setup(MAIN_FIRST);
+  // Another run holds the reserve back until this run's campaigns are all up.
+  const blockerId = await app.createRun(domainId, 'Blocker', { ...SETTINGS, namePattern: 'B {theme} | {number}', pilot: 1 }, readInput(rows()).articles, []);
+  for (let i = 0; i < 12; i++) await tickAll(deps);
+  assert.ok(await allUp(db));
+  await app.pool.query("UPDATE campaigns SET status = 'failed', error = 'test' WHERE run_id = $1 AND status = 'pending'", [blockerId]);
+  const ticks = async (n: number) => {
+    for (let i = 0; i < n; i++) await tickAll(deps);
+  };
+  // (The uploads above end before the reserve starts only if nothing was added yet.)
+  const before = ads.keywords.length;
+  const todo = await db.campaignsWithReserve();
+  assert.ok(todo.length >= 2, 'at least two campaigns still have their reserve to add');
+  const firstSize = (await db.articlesOf(todo[0].name)).filter((a) => a.reserve_status === 'held').length;
+  ads.quotaLeft = firstSize + 1; // the first campaign's reserve fits, the second one's does not
+  await ticks(3);
+  assert.equal(ads.keywords.length - before, firstSize);
+  assert.match((await db.run()).status, /^Waiting: /);
+  const articles = await db.allArticles();
+  const byCampaign = new Map<string, Set<string>>();
+  for (const a of articles) byCampaign.set(a.campaign, (byCampaign.get(a.campaign) ?? new Set()).add(a.reserve_status ?? ''));
+  assert.ok([...byCampaign.values()].every((set) => set.size === 1), 'a campaign is never half done');
+  if (articles.some((a) => a.reserve_status === 'held')) {
+    assert.match((await db.run()).status, /^Waiting: /);
+    assert.ok(Date.parse((await app.getSetting('google_quota_until'))!) > Date.now());
+  }
+  ads.quotaLeft = undefined;
+  await app.setSetting('google_quota_until', new Date(Date.now() - 1000).toISOString());
+  await ticks(4);
+  assert.ok((await db.allArticles()).every((a) => a.reserve_status === 'added'));
+  const mine = new Set((await db.allArticles()).map((a) => a.ad_group_id));
+  assert.equal(ads.keywords.filter((k) => mine.has(k.adGroupId)).length, 60);
+  noKeywordTwice(ads);
+});
+
+test('main keyword first: a reserve keyword Google rejects is left out with the reason; the others are added', async () => {
+  const { ads, db, ticks } = await setup(MAIN_FIRST);
+  ads.failKeyword = 'easy chicken 0';
+  await ticks(14);
+  const articles = await db.allArticles();
+  assert.ok(articles.every((a) => a.reserve_status === 'added'));
+  assert.equal(ads.keywords.length, 59);
+  assert.ok(!ads.keywords.some((k) => k.text === 'easy chicken 0'));
+  const first = articles.find((a) => a.row_index === 0)!;
+  assert.match(first.reserve_error ?? '', /easy chicken 0 \(.*not allowed/i);
+  const report = await reportRows(db);
+  assert.match(String(report.find((r) => r[1] === first.url)!.at(-1)), /^Added, except: .*easy chicken 0/);
+});
+
+test('main keyword first: when Google rejects an article\'s main keyword, its next keyword goes up with the campaign', async () => {
+  const { ads, db, ticks } = await setup(MAIN_FIRST);
+  ads.failKeyword = mainOf(0);
+  await ticks(14);
+  const first = (await db.allArticles()).find((a) => a.row_index === 0)!;
+  assert.equal(first.ad_status, 'uploaded');
+  assert.deepEqual(ads.keywords.filter((k) => k.adGroupId === first.ad_group_id && [mainOf(0), 'easy chicken 0'].includes(k.text)).map((k) => k.text), ['easy chicken 0']);
+  assert.ok((await db.allArticles()).every((a) => a.reserve_status === 'added'));
+  assert.equal(ads.keywords.length, 59);
+  noKeywordTwice(ads);
+});
+
+test('main keyword first: two such runs get their reserve oldest run first; a stopped run adds nothing and does not block the next', async () => {
+  const { app, ads, db, deps, domainId } = await setup(MAIN_FIRST);
+  const input = readInput(rows());
+  const otherId = await app.createRun(domainId, 'Second list', { ...SETTINGS, ...MAIN_FIRST, namePattern: 'B {theme} | {number}' }, input.articles, []);
+  const other = app.forRun(otherId);
+  // Upload both runs' campaigns with nothing of the reserve getting through: Google's limit ends first.
+  let quotaSet = false;
+  for (let i = 0; i < 30; i++) {
+    const all = [...(await db.campaigns()), ...(await other.campaigns())];
+    if (all.length >= 2 && (await other.get('grouped')) === '1' && (await db.get('grouped')) === '1' && all.every((c) => c.status === 'uploaded')) break;
+    await tickAll(deps);
+  }
+  const held = async (d: typeof db) => (await d.allArticles()).filter((a) => a.reserve_status === 'held').length;
+  const added = async (d: typeof db) => (await d.allArticles()).filter((a) => a.reserve_status === 'added').length;
+  // Whatever went through so far, the older run is never behind the newer one.
+  assert.ok((await added(other)) === 0 || (await held(db)) === 0, 'the newer run got reserve keywords while the older one still had some');
+  for (let i = 0; i < 8; i++) {
+    await tickAll(deps);
+    assert.ok((await added(other)) === 0 || (await held(db)) === 0);
+  }
+  assert.equal(await held(db), 0);
+  assert.equal(await held(other), 0);
+  assert.equal(ads.keywords.length, 120);
+  noKeywordTwice(ads);
+  void quotaSet;
+});
+
+test('main keyword first: a stopped run adds nothing; the next run is not blocked by it; resume carries on', async () => {
+  const { app, ads, db, deps, domainId } = await setup(MAIN_FIRST);
+  const input = readInput(rows());
+  const otherId = await app.createRun(domainId, 'Second list', { ...SETTINGS, ...MAIN_FIRST, namePattern: 'B {theme} | {number}' }, input.articles, []);
+  const other = app.forRun(otherId);
+  // A third run holds every reserve back until both runs' campaigns are up.
+  const blockerId = await app.createRun(domainId, 'Blocker', { ...SETTINGS, namePattern: 'C {theme} | {number}', pilot: 1 }, input.articles, []);
+  for (let i = 0; i < 14; i++) await tickAll(deps);
+  assert.ok((await allUp(db)) && (await allUp(other)));
+  assert.equal(reserveOnly(ads).length, 0);
+  await db.set('stopped', '1');
+  await app.pool.query("UPDATE campaigns SET status = 'failed', error = 'test' WHERE run_id = $1 AND status = 'pending'", [blockerId]);
+  for (let i = 0; i < 8; i++) await tickAll(deps);
+  assert.ok((await db.allArticles()).every((a) => a.reserve_status === 'held'), 'a stopped run adds nothing');
+  assert.ok((await other.allArticles()).every((a) => a.reserve_status === 'added'), 'the newer run is not blocked by the stopped one');
+  // Also not with "add now" set: stopped means nothing is sent.
+  await db.set('reserve_now', '1');
+  for (let i = 0; i < 3; i++) await tickAll(deps);
+  assert.ok((await db.allArticles()).every((a) => a.reserve_status === 'held'));
+  await db.set('reserve_now', '');
+  await db.set('stopped', '0');
+  for (let i = 0; i < 6; i++) await tickAll(deps);
+  assert.ok((await db.allArticles()).every((a) => a.reserve_status === 'added'));
+  noKeywordTwice(ads);
+});
+
+test('main keyword first: an article with a single keyword has nothing in reserve; a run with all keywords at once is untouched', async () => {
+  const csv = ['URL,Title,Keyword', 'https://example.com/chicken-0/,chicken dish 0,chicken recipe one', 'https://example.com/cake-1/,cake dish 1,"cake recipe one, easy cake"'].join('\n');
+  const one = await setup(MAIN_FIRST, csv);
+  await one.ticks(10);
+  const articles = await one.db.allArticles();
+  assert.equal(articles.find((a) => a.row_index === 0)!.reserve_status, null);
+  assert.equal(articles.find((a) => a.row_index === 1)!.reserve_status, 'added');
+  assert.equal(one.ads.keywords.length, 3);
+  const all = await setup({}, csv);
+  await all.ticks(10);
+  assert.ok((await all.db.allArticles()).every((a) => a.reserve_status === null));
+  assert.equal(all.ads.keywords.length, 3);
+  assert.equal(reserveOnly(all.ads).length, 0, 'no keyword-only request for a run with all keywords at once');
+  assert.equal(reserveOnly(one.ads).length, 1);
+});
+
+test('main keyword first: the worker may exit while the reserve waits for another run, and the reserve is not lost', async () => {
+  const { app, ads, db, deps, domainId } = await setup(MAIN_FIRST);
+  const input = readInput(rows());
+  const otherId = await app.createRun(domainId, 'Second list', { ...SETTINGS, namePattern: 'B {theme} | {number}', pilot: 1 }, input.articles, []);
+  let idle = false;
+  for (let i = 0; i < 20 && !idle; i++) idle = (await passAndCheckIdle(deps)).idle;
+  assert.equal(idle, true);
+  assert.ok((await db.allArticles()).every((a) => a.reserve_status === 'held'));
+  assert.equal((await db.run()).finished, false);
+  await app.forRun(otherId).set('upload_rest', '1');
+  assert.equal((await passAndCheckIdle(deps)).idle, false);
+  for (let i = 0; i < 12; i++) await passAndCheckIdle(deps);
+  assert.ok((await db.allArticles()).every((a) => a.reserve_status === 'added'));
+  noKeywordTwice(ads);
 });

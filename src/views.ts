@@ -332,7 +332,8 @@ ${
         ? picker('languages', 'Languages', lists.languages, v.languages ?? '', "From Google's list. One or several.")
         : text('languages', 'Languages', "Language codes, separated by commas (en, es). Google's list of names is not loaded yet.")
     }
-${select('matchType', 'Keyword match type', MATCH_TYPES.map((m) => [m, m[0] + m.slice(1).toLowerCase()] as [string, string]), 'Applies to every keyword of the run.')}`,
+${select('matchType', 'Keyword match type', MATCH_TYPES.map((m) => [m, m[0] + m.slice(1).toLowerCase()] as [string, string]), 'Applies to every keyword of the run.')}
+${select('keywordOrder', 'Keywords', [['all', 'All keywords with the campaign'], ['main_first', 'Main keyword first, the rest in reserve']], 'Main keyword first: a campaign is created with one keyword per article (the first in its Keyword cell). The other keywords are kept and added on their own once no run has a campaign left to upload. Every keyword costs one of Google\'s daily operations, so campaigns get created faster this way.', 'wide')}`,
   )}${group(
     'Structure',
     's6',

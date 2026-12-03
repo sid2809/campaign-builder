@@ -8,7 +8,8 @@ import type { AppDb, RunDb } from './db.ts';
 import { collectCopyBatches, submitCopyBatch, type BatchClient } from './copy.ts';
 import { runGrouping } from './grouping.ts';
 import { AdsError, isQuotaError, type AdsPort } from './ads.ts';
-import { preflight, resolveTargets, campaignsInAccount, uploadCampaign, topUpCampaign, enableWave, applyCampaignRequests, removeRunCampaigns, speedGate, sync, QuotaReached, googleQuotaExhausted } from './upload.ts';
+import { preflight, resolveTargets, campaignsInAccount, uploadCampaign, topUpCampaign,
+  addReserveKeywords, enableWave, applyCampaignRequests, removeRunCampaigns, speedGate, sync, QuotaReached, googleQuotaExhausted } from './upload.ts';
 import { IDLE_STAY_MINUTES, SYNC_WHILE_UPLOADING_MINUTES, UPLOAD_SLICE_SECONDS, SYNC_EVERY_HOURS, UPLOAD_MAX_ATTEMPTS, type Wave } from './config.ts';
 import type { RunSettings } from './settings.ts';
 import { ensureLists } from './lists.ts';
@@ -83,6 +84,7 @@ async function passRun(deps: Deps, runId: number, out: { more: boolean }): Promi
     // In the middle of an upload the statuses are read back only now and then; at its end, always.
     const lastSync = await db.get('last_sync');
     if (!out.more || !lastSync || Date.now() - Date.parse(lastSync) > SYNC_WHILE_UPLOADING_MINUTES * 60_000) await syncIfDue(db, ads);
+    if (!stopped && !out.more) out.more = await reserve(db, ads, settings, deps.uploadSliceMs ?? UPLOAD_SLICE_SECONDS * 1000);
   } catch (error) {
     // Google refused a query or an enable for quota (uploads handle this themselves).
     if (error instanceof AdsError && isQuotaError(error)) error = await googleQuotaExhausted(deps.app, error, runId);
@@ -95,6 +97,27 @@ async function passRun(deps: Deps, runId: number, out: { more: boolean }): Promi
   }
   if (stopped) return db.setStatus(STOPPED_STATUS);
   await describe(db, settings);
+}
+
+// Reserve keywords ("main keyword first" runs): a campaign goes up with one keyword per article, the others
+// are added afterwards. Campaigns come first: on its own this step does nothing while any run still has a
+// campaign to create, and then takes the runs oldest first. "Add reserve keywords now" on a run skips the wait.
+// Returns true when it stopped only because its time for this pass was up, with more to add.
+async function reserve(db: RunDb, ads: AdsPort, settings: RunSettings, sliceMs: number): Promise<boolean> {
+  const todo = await db.campaignsWithReserve();
+  if (todo.length === 0) return false;
+  if ((await db.get('reserve_now')) !== '1') {
+    if ((await db.app.runsWithCampaignsLeft()).length > 0) return false;
+    if ((await db.app.reserveTurn()) !== db.runId) return false;
+  }
+  const started = Date.now();
+  let done = 0;
+  for (const campaign of todo) {
+    if (done > 0 && Date.now() - started >= sliceMs) return true;
+    if (!(await addReserveKeywords(db, ads, settings, campaign.name))) return false; // a temporary error: next pass
+    done++;
+  }
+  return false;
 }
 
 export const STOPPED_STATUS = 'Stopped by you: nothing more is written or uploaded until you resume';
@@ -256,10 +279,24 @@ async function describe(db: RunDb, settings: RunSettings): Promise<void> {
   const lastUpload = state.last_upload ? Date.parse(state.last_upload) : Date.now();
   const syncWindowOver = Date.now() - lastUpload >= DAILY_SYNC_DAYS * 24 * 3600 * 1000;
   // Nothing left for the worker once everything is uploaded and enabled and the daily sync window is over.
-  await db.setFinished(notEnabled === 0 && syncWindowOver && copyPending === 0);
+  // Reserve keywords still to add keep the run open, and the status says what they wait for.
+  const reserveLeft = (await db.campaignsWithReserve()).length;
+  let reserveNote = '';
+  if (reserveLeft > 0) {
+    const others = await db.app.runsWithCampaignsLeft();
+    const of = `Reserve keywords: ${reserveLeft} ${reserveLeft === 1 ? 'campaign' : 'campaigns'} to go`;
+    if (state.reserve_now === '1') reserveNote = `. ${of}, being added now`;
+    else if (others.length > 0) {
+      const first = others[0];
+      const what = first.left === null ? 'not laid out yet' : `${first.left} ${first.left === 1 ? 'campaign' : 'campaigns'} to upload`;
+      reserveNote = `. ${of}, waiting until every run's campaigns are uploaded (run "${first.name}": ${what}${others.length > 1 ? `, and ${others.length - 1} more ${others.length === 2 ? 'run' : 'runs'}` : ''})`;
+    } else if ((await db.app.reserveTurn()) !== db.runId) reserveNote = `. ${of}, after the older runs' reserve keywords`;
+    else reserveNote = `. ${of}, being added`;
+  }
+  await db.setFinished(notEnabled === 0 && syncWindowOver && copyPending === 0 && reserveLeft === 0);
   if (uploaded.length === 0) return db.setStatus(`Nothing was uploaded${failedNote}`);
-  if (notEnabled > 0) return db.setStatus(`Uploaded (paused): ${uploaded.length} campaigns${failedNote}. ${notEnabled} not enabled yet`);
-  return db.setStatus(`Uploaded and enabled: ${uploaded.length} campaigns${failedNote}`);
+  if (notEnabled > 0) return db.setStatus(`Uploaded (paused): ${uploaded.length} campaigns${failedNote}. ${notEnabled} not enabled yet${reserveNote}`.slice(0, 600));
+  return db.setStatus(`Uploaded and enabled: ${uploaded.length} campaigns${failedNote}${reserveNote}`.slice(0, 600));
 }
 
 // One pass over every run that still needs the worker. One run's error never stops the others.

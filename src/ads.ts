@@ -158,11 +158,13 @@ export const keywordKey = (keyword: string) => keyword.toLowerCase().replace(/\s
 
 // `rejected` holds keywords Google refused, as "<ad group>\u0000<keyword>"; they are left out.
 // `noPaths` holds the URLs of ads to send without their display path (Google refused the ad once with it).
-export function adsFromArticles(articles: ArticleRow[], rejected: Set<string> = new Set(), noPaths: Set<string> = new Set()): Ad[] {
+// `mainOnly`: each article brings one keyword, its main one (the first in its Keyword cell; if Google rejected
+// that one, the next), and the others stay in reserve.
+export function adsFromArticles(articles: ArticleRow[], rejected: Set<string> = new Set(), noPaths: Set<string> = new Set(), mainOnly = false): Ad[] {
   return articles.map((a) => ({
     url: a.url,
     adGroup: a.ad_group,
-    keywords: [...new Set(a.keywords.map(keywordKey))].filter((k) => k && !rejected.has(`${a.ad_group}\u0000${k}`)),
+    keywords: [...new Set(a.keywords.map(keywordKey))].filter((k) => k && !rejected.has(`${a.ad_group}\u0000${k}`)).slice(0, mainOnly ? 1 : undefined),
     headlines: a.headlines ?? [],
     descriptions: a.descriptions ?? [],
     paths: noPaths.has(a.url) ? [] : (a.paths ?? []).slice(0, 2),
@@ -292,6 +294,31 @@ function appendAdGroups(
       );
     }
   }
+}
+
+// The reserve keywords of a campaign that is already in Google Ads: for each ad group (by its Google ID), every
+// keyword of the given articles that is not there yet (`existingKeywords`, as "<ad group>\u0000<keyword>") and
+// that Google has not rejected. Nothing else is touched.
+export function reserveOperations(customerId: string, articles: ArticleRow[], settings: RunSettings, existingKeywords: Set<string>, rejected: Set<string>): CampaignPlan {
+  const cid = cleanCustomerId(customerId);
+  const operations: Operation[] = [];
+  const roles: OpRole[] = [];
+  const seen = new Set<string>();
+  for (const a of articles) {
+    if (!a.ad_group_id) continue;
+    for (const keyword of new Set(a.keywords.map(keywordKey))) {
+      const key = `${a.ad_group}\u0000${keyword}`;
+      if (!keyword || seen.has(key) || existingKeywords.has(key) || rejected.has(key)) continue;
+      seen.add(key);
+      operations.push({
+        entity: 'ad_group_criterion',
+        operation: 'create',
+        resource: { ad_group: `customers/${cid}/adGroups/${a.ad_group_id}`, status: enums.AdGroupCriterionStatus.ENABLED, keyword: { text: keyword, match_type: enums.KeywordMatchType[settings.matchType] } },
+      });
+      roles.push({ kind: 'keyword', adGroup: a.ad_group, keyword });
+    }
+  }
+  return { operations, roles };
 }
 
 // Adds ads (and their keywords, and any missing ad groups) to a campaign that already exists in Google Ads.

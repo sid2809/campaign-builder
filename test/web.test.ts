@@ -669,3 +669,51 @@ test('cancel enabling: a waiting Enable click can be taken back; the button retu
   await ticks(1);
   assert.ok(ads.live().every((c) => c.fields.status === 2));
 });
+
+test('main keyword first: the choice on the New run form, the reserve tile, "Add reserve keywords now" and "Back to automatic"', async () => {
+  const { app, get, post, login, ads, ticks } = await start();
+  await login();
+  await post('/domains/new', { ...settingsToForm({ ...DEFAULT_SETTINGS, account: '197-000-0000', labels: ['Ponly Test'] }), name: 'example.com' });
+  const [domain] = await app.domains();
+  // The form offers the choice; "all with the campaign" is what it shows unless chosen otherwise.
+  const form = await (await get(`/runs/new?domain=${domain.id}`)).text();
+  assert.match(form, /<option value="all" selected>All keywords with the campaign<\/option><option value="main_first">Main keyword first, the rest in reserve<\/option>/);
+  // A value that is neither is refused, not corrected.
+  const bad = await (await post('/runs/new', { speedChoice: 'full', ...RUN_FORM, pilot: '0', name: 'Bad', review: 'no', keywordOrder: 'some', domain_id: String(domain.id), csv: CSV, step: 'start' })).text();
+  assert.match(bad, /Keywords: choose/);
+  assert.equal((await app.runs()).length, 0);
+
+  const started = await post('/runs/new', { speedChoice: 'full', ...RUN_FORM, pilot: '0', name: 'Main first', review: 'no', keywordOrder: 'main_first', domain_id: String(domain.id), csv: CSV, step: 'start' });
+  const runPath = started.headers.get('location')!;
+  const [run] = await app.runs();
+  assert.equal(run.settings.keywordOrder, 'main_first');
+  // A second run that waits for "Upload rest" holds the reserve back.
+  await post('/runs/new', { speedChoice: 'full', ...RUN_FORM, pilot: '1', name: 'Other list', namePattern: 'B {theme} | {number}', review: 'no', domain_id: String(domain.id), csv: CSV, step: 'start' });
+  await ticks(8);
+  const mine = new Set((await app.forRun(run.id).allArticles()).map((x) => x.ad_group_id));
+  const second = () => ads.keywords.filter((k) => mine.has(k.adGroupId) && k.text === 'best chicken soup').length;
+  assert.equal(ads.keywords.filter((k) => mine.has(k.adGroupId)).length, 3, 'one keyword per article is in Google Ads');
+  assert.equal(second(), 0);
+  let page = await (await get(runPath)).text();
+  assert.match(page, /Reserve keywords<\/h2>/);
+  assert.match(page, /<b>0<\/b> of 1 added/);
+  assert.match(page, /Waiting until every run&#39;s campaigns are uploaded. Still to upload: &quot;Other list&quot; \(\d+ campaigns?\)/);
+  assert.match(page, /value="reserve_now"/);
+  assert.doesNotMatch(page, /value="reserve_auto"/);
+  assert.match(await (await get(`${runPath}?tab=settings`)).text(), /main keyword first, the rest in reserve/);
+  // Back to automatic when it is already automatic: nothing changes.
+  assert.match(decodeURIComponent((await post(`${runPath}/action`, { action: 'reserve_auto' })).headers.get('location')!), /Nothing changed/);
+  const now = await post(`${runPath}/action`, { action: 'reserve_now' });
+  assert.match(decodeURIComponent(now.headers.get('location')!), /will be added now, without waiting for the other runs/);
+  page = await (await get(runPath)).text();
+  assert.match(page, /value="reserve_auto"/);
+  await ticks(2);
+  assert.equal(second(), 1);
+  page = await (await get(runPath)).text();
+  assert.match(page, /<b>1<\/b> of 1 added/);
+  assert.match(page, /Every reserve keyword has been sent to Google Ads/);
+  assert.match(decodeURIComponent((await post(`${runPath}/action`, { action: 'reserve_retry' })).headers.get('location')!), /Nothing changed: no reserve keywords have failed/);
+  // A run with all keywords at once shows no reserve tile.
+  const other = (await app.runs()).find((r) => r.name === 'Other list')!;
+  assert.doesNotMatch(await (await get(`/runs/${other.id}`)).text(), /Reserve keywords<\/h2>/);
+});

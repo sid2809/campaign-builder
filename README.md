@@ -128,3 +128,25 @@ The app's name in the pages is Ads Buddy AI. The repo, the package, the session 
 ## Display path
 
 The model writes two display path parts (15 characters each; letters, digits, hyphens) with the ad copy. A part that does not fit is left out, never cut. An ad Google refuses while it carries a path is sent once more without it.
+
+## Main keyword first, the rest in reserve
+
+A choice on the New run form ("Keywords"), per run. New runs only; a run keeps the choice it was started with.
+
+- **All keywords with the campaign** (as before): every keyword of an article goes up with its campaign.
+- **Main keyword first, the rest in reserve**: a campaign is created with one keyword per article, the first in
+  its Keyword cell (if Google rejects that one, the article's next keyword is used). The other keywords are kept.
+
+When the reserve is added:
+
+- On its own, only while **no run has a campaign left to create**. A campaign that waits for anything counts:
+  its turn, a speed limit, Google's daily limit, your approval, "Upload rest", a stopped run, a run whose
+  campaigns are not laid out yet. A campaign that failed for good (3 tries; "Retry failed" brings it back) does
+  not count, and neither does a run being deleted.
+- Oldest run first, campaign by campaign. One request per campaign: all of its reserve is added or none.
+  The keywords already in the campaign are read first, so nothing is added twice.
+- Until Google refuses for the daily limit; then it waits like everything else and carries on.
+- "Add reserve keywords now" on a run adds that run's reserve without waiting for other runs (its own
+  campaigns still go first). "Back to automatic" undoes it for what is not added yet.
+- A stopped run adds nothing. A reserve keyword Google rejects is left out with the reason, in the report's
+  last column ("Reserve keywords"). A run is not done while it has reserve keywords to add.

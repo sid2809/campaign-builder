@@ -102,6 +102,10 @@ CREATE TABLE IF NOT EXISTS ops (
 ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS requested TEXT;
 ALTER TABLE articles ADD COLUMN IF NOT EXISTS paths JSONB;
 ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS uploaded_at TIMESTAMPTZ;
+-- Reserve keywords (runs with "main keyword first"): 'held' until the article's other keywords are added, then
+-- 'added'; 'failed' with the reason when Google refused the request for another cause. NULL: nothing in reserve.
+ALTER TABLE articles ADD COLUMN IF NOT EXISTS reserve_status TEXT;
+ALTER TABLE articles ADD COLUMN IF NOT EXISTS reserve_error TEXT;
 CREATE INDEX IF NOT EXISTS ops_ts ON ops (ts);
 CREATE INDEX IF NOT EXISTS articles_campaign ON articles (run_id, campaign);
 `;
@@ -133,6 +137,8 @@ export interface ArticleRow {
   approval: string | null;
   policy_topics: string | null;
   error: string | null;
+  reserve_status: 'held' | 'added' | 'failed' | null; // the article's keywords beyond its main one
+  reserve_error: string | null;
 }
 
 export interface CampaignRow {
@@ -264,7 +270,7 @@ export class AppDb {
         (SELECT coalesce(string_agg(id || ':' || finished || ':' || coalesce(waiting, ''), ',' ORDER BY id), '') FROM runs),
         (SELECT coalesce(md5(string_agg(run_id || ':' || key || '=' || value, ',' ORDER BY run_id, key)), '') FROM run_state WHERE key <> 'held'),
         (SELECT coalesce(string_agg(x, ',' ORDER BY x), '') FROM (
-          SELECT concat_ws(':', run_id, copy_status, ad_status, count(*), sum(copy_attempts), sum(tag_attempts), count(theme), count(topic), count(batch_id), count(tag_batch), count(approval), count(NULLIF(campaign, ''))) AS x
+          SELECT concat_ws(':', run_id, copy_status, ad_status, count(*), sum(copy_attempts), sum(tag_attempts), count(theme), count(topic), count(batch_id), count(tag_batch), count(approval), count(NULLIF(campaign, '')), count(*) FILTER (WHERE reserve_status = 'held'), count(*) FILTER (WHERE reserve_status = 'added'), count(*) FILTER (WHERE reserve_status = 'failed')) AS x
           FROM articles GROUP BY run_id, copy_status, ad_status) a),
         (SELECT coalesce(md5(string_agg(concat_ws(':', run_id, name, wave, status, attempts, coalesce(requested, ''), coalesce(campaign_id, ''), coalesce(enabled_at::text, '')), ',' ORDER BY run_id, name)), '') FROM campaigns),
         (SELECT coalesce(string_agg(id || ':' || status, ',' ORDER BY id), '') FROM batches),
@@ -291,6 +297,34 @@ export class AppDb {
       }
     }
     return times;
+  }
+
+  // Runs that still have campaigns to create in Google Ads, with how many: a campaign that is pending (whatever
+  // it waits for: its turn, your approval, "Upload rest", a stopped run), or a run whose campaigns are not laid
+  // out yet. Reserve keywords wait for this list to be empty. Failed campaigns do not count: they need your
+  // "Retry failed". A run being deleted does not count either.
+  async runsWithCampaignsLeft(): Promise<{ id: number; name: string; left: number | null }[]> {
+    const { rows } = await this.pool.query(`
+      SELECT r.id, r.name,
+        CASE WHEN EXISTS (SELECT 1 FROM run_state s WHERE s.run_id = r.id AND s.key = 'grouped' AND s.value = '1')
+             THEN (SELECT COUNT(*)::int FROM campaigns c WHERE c.run_id = r.id AND c.status = 'pending') END AS "left"
+      FROM runs r
+      WHERE NOT EXISTS (SELECT 1 FROM run_state d WHERE d.run_id = r.id AND d.key = 'delete_requested' AND d.value IN ('record', 'remove'))
+        AND (EXISTS (SELECT 1 FROM campaigns c WHERE c.run_id = r.id AND c.status = 'pending')
+          OR (NOT r.finished AND NOT EXISTS (SELECT 1 FROM run_state s WHERE s.run_id = r.id AND s.key = 'grouped' AND s.value = '1')))
+      ORDER BY r.id`);
+    return rows;
+  }
+
+  // Whose turn it is to have reserve keywords added automatically: the oldest run that has some to add and is
+  // not stopped, set to "add now" or being deleted. Undefined when no run has any.
+  async reserveTurn(): Promise<number | undefined> {
+    const { rows } = await this.pool.query(`
+      SELECT MIN(c.run_id)::int AS id FROM campaigns c
+      WHERE c.status = 'uploaded' AND c.campaign_id IS NOT NULL
+        AND EXISTS (SELECT 1 FROM articles a WHERE a.run_id = c.run_id AND a.campaign = c.name AND a.reserve_status = 'held' AND a.ad_status = 'uploaded' AND a.ad_group_id IS NOT NULL)
+        AND NOT EXISTS (SELECT 1 FROM run_state s WHERE s.run_id = c.run_id AND ((s.key = 'stopped' AND s.value = '1') OR (s.key = 'reserve_now' AND s.value = '1') OR (s.key = 'delete_requested' AND s.value IN ('record', 'remove'))))`);
+    return rows[0]?.id ?? undefined;
   }
 
   async activeRuns(): Promise<RunRow[]> {
@@ -340,6 +374,8 @@ export class AppDb {
           [runId, chunk.map((_, n) => i + n), chunk.map((a) => a.rowNumber), chunk.map((a) => a.url), chunk.map((a) => a.title), chunk.map((a) => JSON.stringify(a.keywords))],
         );
       }
+      // "Main keyword first": an article with more than one keyword has the others in reserve.
+      if (settings.keywordOrder === 'main_first') await q.query("UPDATE articles SET reserve_status = 'held' WHERE run_id = $1 AND jsonb_array_length(keywords) > 1", [runId]);
       for (const s of skipped) {
         await q.query('INSERT INTO skipped_rows (run_id, row_number, url, title, keywords, reason) VALUES ($1, $2, $3, $4, $5, $6)', [runId, s.row_number, s.url, s.title, s.keywords, s.reason]);
       }
@@ -634,6 +670,42 @@ export class RunDb {
        ORDER BY c.position`,
       [wave],
     );
+  }
+
+  // ---------- reserve keywords ----------
+  // Uploaded campaigns that still have articles whose reserve keywords are to be added (their ads are in Google Ads).
+  async campaignsWithReserve(): Promise<CampaignRow[]> {
+    return this.rows(
+      `SELECT c.* FROM campaigns c WHERE c.run_id = $1 AND c.status = 'uploaded' AND c.campaign_id IS NOT NULL
+       AND EXISTS (SELECT 1 FROM articles a WHERE a.run_id = c.run_id AND a.campaign = c.name AND a.reserve_status = 'held' AND a.ad_status = 'uploaded' AND a.ad_group_id IS NOT NULL)
+       ORDER BY c.position`,
+    );
+  }
+
+  // Articles and keywords in reserve, by state. A keyword count is every keyword of the article but its main one.
+  async reserveCounts(): Promise<{ held: number; added: number; failed: number; keywordsHeld: number; keywordsAdded: number; waitingForAd: number }> {
+    const row = (
+      await this.rows<Record<string, number>>(
+        `SELECT COUNT(*) FILTER (WHERE reserve_status = 'held')::int AS held,
+                COUNT(*) FILTER (WHERE reserve_status = 'added')::int AS added,
+                COUNT(*) FILTER (WHERE reserve_status = 'failed')::int AS failed,
+                COALESCE(SUM(jsonb_array_length(keywords) - 1) FILTER (WHERE reserve_status IN ('held', 'failed')), 0)::int AS "keywordsHeld",
+                COALESCE(SUM(jsonb_array_length(keywords) - 1) FILTER (WHERE reserve_status = 'added'), 0)::int AS "keywordsAdded",
+                COUNT(*) FILTER (WHERE reserve_status = 'held' AND ad_status <> 'uploaded')::int AS "waitingForAd"
+         FROM articles WHERE run_id = $1`,
+      )
+    )[0];
+    return { held: row.held, added: row.added, failed: row.failed, keywordsHeld: row.keywordsHeld, keywordsAdded: row.keywordsAdded, waitingForAd: row.waitingForAd };
+  }
+
+  async markReserve(urls: string[], status: 'added' | 'failed', error: string | null = null): Promise<void> {
+    if (urls.length === 0) return;
+    await this.app.pool.query('UPDATE articles SET reserve_status = $3, reserve_error = $4 WHERE run_id = $1 AND url = ANY($2::text[])', [this.runId, urls, status, error]);
+  }
+
+  // "Add reserve keywords now" also gives failed ones another try.
+  async retryReserve(): Promise<number> {
+    return (await this.app.pool.query("UPDATE articles SET reserve_status = 'held', reserve_error = NULL WHERE run_id = $1 AND reserve_status = 'failed'", [this.runId])).rowCount ?? 0;
   }
 
   // `note` on an uploaded ad records what Google left out of it (rejected keywords); it goes in the report.
