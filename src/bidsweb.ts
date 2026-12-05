@@ -24,7 +24,7 @@ const KIND_LABEL: Record<JobKind, string> = { bids: 'Bid changes', pause: 'Pause
 const KIND_HINT: Record<JobKind, string> = {
   bids: 'File columns: <b>Final URL, Current bid, New bid</b>. Other columns are ignored.',
   pause: 'File column: <b>Final URL</b>.',
-  enable: 'File column: <b>Final URL</b>. Turns on only what a Pause job of this tool paused.',
+  enable: 'File column: <b>Final URL</b>. Turns on the URL&#39;s ad if it is paused, and its campaign if that is paused.',
 };
 const STATUS_TEXT: Record<JobRow['status'], [string, '' | 'n' | 'ok' | 'warn' | 'bad']> = {
   new: ['Reading the account', 'n'],
@@ -56,6 +56,7 @@ function stepsText(t: TargetRow, settings: BidSettings, to: number | null): stri
 }
 
 function issueText(t: TargetRow, issue: Issue): string {
+  if (issue === 'shared' && t.kind === 'campaign_enable') return `Turning on this campaign also brings back ${plural(t.other_urls, 'other URL')} in it whose ${t.other_urls === 1 ? 'ad is' : 'ads are'} enabled and not on your list.`;
   if (issue === 'shared') return `${plural(t.other_urls, 'other URL')} with an enabled ad ${t.other_urls === 1 ? 'shares' : 'share'} this ${t.kind === 'campaign_bid' ? "campaign's limit" : "ad group's bid"}: the change moves ${t.other_urls === 1 ? 'it' : 'them'} too.`;
   if (issue === 'mismatch') return `The file says the current bid is ${money(t.file_current_micros)}; in Google Ads it is ${money(t.live_micros)}.`;
   if (issue === 'conflict') return `The file gives different new bids (${t.choices.map(money).join(', ')}) for URLs under this one bid.`;
@@ -98,17 +99,18 @@ ${message ? `<div class="note ok">${esc(message)}</div>` : ''}
 <div class="bento">
 ${tile(`<h2>Jobs</h2>${jobs.length === 0 ? '<p class="muted">No job yet. A job is one file for one account.</p>' : `<div class="scroll"><table><thead><tr><th>Job</th><th>Status</th><th class="num">Changes</th><th class="num">Still to do</th><th></th></tr></thead><tbody>${jobRows}</tbody></table></div>`}`)}
 ${tile(
-  `<h2>Accounts</h2><p class="muted small" style="margin-top:0">For each account the tool stores which ad shows which URL and where that ad's bid lives. Reading an account takes 2 of Google's daily operations, however many ads it has. A new job reads its account by itself.</p>
+  `<h2>Accounts</h2><p class="muted small" style="margin-top:0">For each account the tool stores which ad shows which URL and where that ad's bid lives. Reading an account takes 2 of Google's daily operations, however many ads it has. A new job reads its account by itself; read it again whenever the account has new ads.</p>
+<form class="row" method="post" action="/bids/sync" style="margin-bottom:12px"><input type="text" name="account" placeholder="Account ID, e.g. 197-844-9758" aria-label="Account ID to read" style="max-width:280px" required><button class="mini">Read this account</button></form>
 ${accounts.length === 0 ? '<p class="muted">No account read yet.</p>' : `<div class="scroll"><table><thead><tr><th>Account</th><th class="num">Ad URLs stored</th><th>Last read</th><th></th></tr></thead><tbody>${accountRows}</tbody></table></div>`}`,
 )}
 ${tile(
   `<h2>How a URL is matched and what is changed</h2>
 <ul class="small" style="margin:0;padding-left:18px;line-height:1.7">
 <li>A URL is compared with the final URL of the account's ads, ignoring http/https, "www.", a final "/" and anything after "?". Letter case in the path matters.</li>
-<li><b>Maximize Clicks</b> campaign: the campaign's maximum CPC bid limit is changed. <b>Manual CPC</b>: the ad group's default bid. Other strategies, a shared (portfolio) strategy and a campaign without a limit are left alone and listed.</li>
+<li>A bid file changes Search campaigns only; Display campaigns are left alone. <b>Maximize Clicks</b> campaign: the campaign's maximum CPC bid limit is changed. <b>Manual CPC</b>: the ad group's default bid. Other strategies, a shared (portfolio) strategy and a campaign without a limit are left alone and listed.</li>
 <li>You are asked before anything is changed when other URLs share the bid, when the file's current bid is not the bid in Google Ads, when a URL is in more than one place, or when the file gives different bids for one bid.</li>
 <li><b>In steps</b>: each step changes the bid by at most the percentage you set, with the days you set between steps. If the bid is changed by hand in Google Ads meanwhile, that change stops and is flagged.</li>
-<li><b>Pause</b>: the ad of the URL is paused. If it is the campaign's only ad, the campaign is paused instead; if every ad of a campaign is on the list, the ads and the campaign are paused. <b>Turn on</b> undoes exactly what a Pause job paused.</li>
+<li><b>Pause</b>: the ad of the URL is paused. If it is the campaign's only ad, the campaign is paused instead; if every ad of a campaign is on the list, the ads and the campaign are paused. <b>Turn on</b>: the URL&#39;s ad is enabled if it is paused, and its campaign if that is paused, whoever paused them. You are asked first when turning on a campaign would bring back other URLs.</li>
 </ul>`,
 )}</div>`,
     );
@@ -231,7 +233,7 @@ ${ready.length > 0 ? tile(`<h2>Ready <span class="muted" style="font-weight:400"
 ${untouched.length > 0 ? tile(`<h2>Left as it is <span class="muted" style="font-weight:400">(${untouched.length})</span></h2><div class="scroll"><table><thead><tr><th>Where</th><th>What</th><th>Why</th></tr></thead><tbody>${untouchedRows}</tbody></table></div>`) : ''}
 ${leftOutTable}
 </div></form>
-<div class="row" style="margin-top:14px">${downloads}${action('delete', 'Delete this job', 'quiet')}</div>
+<div class="row" style="margin-top:14px">${action('reread', 'Read the account again and redo this preview', 'quiet')}${downloads}${action('delete', 'Delete this job', 'quiet')}</div>
 <script>
 document.querySelectorAll('[data-all]').forEach(function (b) {
   b.addEventListener('click', function () { document.querySelectorAll('select.decision').forEach(function (s) { s.value = b.getAttribute('data-all'); }); });
@@ -345,6 +347,12 @@ ${leftOutTable}</div>
         const problems = await applyJob(app, job!.id, decisions, picked);
         if (problems.length > 0) return req.send(400, await jobPage((await db.job(job!.id))!, '', problems, req.refreshScript));
         return to('Applied. The worker makes the changes within about a minute; this page shows each one.');
+      }
+      if (form.action === 'reread') {
+        if (job!.status !== 'review') return to('Nothing changed: only a job that waits for you can be previewed again.');
+        await db.setJob(job!.id, 'new');
+        log(`bids: job ${job!.id}: account to be read again, preview to be redone`);
+        return to('The account will be read again within about a minute, and this preview redone. Your decisions on this page are not kept.');
       }
       if (form.action === 'stop') {
         if (job!.status !== 'active') return to('Nothing changed: this job is not in progress.');

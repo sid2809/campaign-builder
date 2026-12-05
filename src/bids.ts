@@ -402,6 +402,10 @@ export async function buildPreview(app: AppDb, jobId: number): Promise<void> {
       }
       for (const m of found) {
         let t: NewTarget | undefined;
+        if (m.channel === 'DISPLAY') {
+          say(row.row_number, `Display campaign "${m.campaign_name}": left alone (bid files change Search campaigns only)`);
+          continue;
+        }
         if (m.strategy === 'TARGET_SPEND') {
           if (m.portfolio) say(row.row_number, `campaign "${m.campaign_name}": not changed, its bid limit sits on a shared (portfolio) strategy`);
           else if (!m.ceiling_micros) say(row.row_number, `campaign "${m.campaign_name}": not changed, it has no maximum CPC bid limit set`);
@@ -468,30 +472,38 @@ export async function buildPreview(app: AppDb, jobId: number): Promise<void> {
       }
     }
   } else {
-    const open = (await app.pool.query('SELECT level, resource FROM tool_paused WHERE account = $1 AND enabled_at IS NULL', [job.account])).rows as { level: string; resource: string }[];
-    const paused = new Set(open.map((p) => p.resource));
+    // Turn on: the URL's ad when it is paused, and its campaign when that is paused, whoever paused them.
+    // A paused ad group is not touched; the row says so.
     for (const row of usable) {
       const found = byKey.get(row.url_key) ?? [];
       if (found.length === 0) {
         say(row.row_number, 'not found: no ad in the account shows this URL');
         continue;
       }
-      let any = false;
       for (const m of found) {
-        if (paused.has(adResource(m))) {
+        let any = false;
+        if (m.ad_status === 'PAUSED') {
           const t = target('ad_enable', adResource(m), m, { ad_group_id: m.ad_group_id, ad_group_name: m.ad_group_name, ad_id: m.ad_id });
           t.urlSet.add(row.url);
           link(row.row_number, t);
           any = true;
         }
-        if (paused.has(campaignResource(m.campaign_id))) {
+        if (m.campaign_status === 'PAUSED') {
           const t = target('campaign_enable', campaignResource(m.campaign_id), m);
           t.urlSet.add(row.url);
           link(row.row_number, t);
           any = true;
         }
+        if (m.ad_group_status === 'PAUSED') say(row.row_number, `ad group "${m.ad_group_name}" of "${m.campaign_name}" is paused: this tool does not turn on ad groups, so the ad will not show until you do`);
+        else if (!any) say(row.row_number, `already on in "${m.campaign_name}": nothing to do`);
       }
-      if (!any) say(row.row_number, 'nothing to turn on: this tool did not pause its ad or its campaign');
+    }
+    // Turning on a campaign also brings back every other URL in it whose ad is enabled: you decide.
+    for (const t of targets.values()) {
+      if (t.kind !== 'campaign_enable') continue;
+      const others = siblings.filter((s) => s.campaign_id === t.campaign_id && s.ad_status === 'ENABLED' && s.ad_group_status === 'ENABLED' && !fileKeys.has(s.url_key));
+      t.other_urls = new Set(others.map((s) => s.url_key)).size;
+      if (t.other_urls > 0) t.issues!.push('shared');
     }
   }
 
@@ -533,7 +545,7 @@ export const TARGET_LABEL: Record<TargetKind, string> = {
   campaign_enable: 'enable the campaign',
 };
 export const ISSUE_TEXT: Record<Issue, string> = {
-  shared: 'Other URLs share this bid',
+  shared: 'Other URLs are affected too',
   conflict: 'The file gives different new bids for URLs under this one bid',
   mismatch: "The file's current bid is not the bid in Google Ads",
   multi: 'The URL is in more than one place',

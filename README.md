@@ -158,7 +158,8 @@ nothing reaches Google Ads before step 3.
 
 1. **The account is read** by the worker: which ad shows which URL, and where that ad's bid lives. Two queries
    (2 of Google's daily operations) however many ads the account has. The result is stored per account
-   (`url_map`) and replaced at every read.
+   (`url_map`) and replaced at every read. Read an account again at any time on the Bids page ("Read again", or
+   "Read this account" for one no job has used); a job that waits for you can have its preview redone.
 2. **Preview.** The file's URLs are matched and every change is listed. A URL is compared with the ads' final
    URLs ignoring http/https, "www.", a final "/" and anything after "?"; letter case in the path matters.
 3. **You press Apply.** Flagged changes need Apply or Skip from you first.
@@ -172,6 +173,7 @@ File formats (CSV, other columns are ignored):
 
 Where a bid is changed:
 
+- Search campaigns only: a Display campaign is left alone by a bid file and listed.
 - Maximize Clicks campaign: the campaign's maximum CPC bid limit.
 - Manual CPC campaign: the ad group's default bid.
 - Left alone and listed with the reason: other bid strategies, a shared (portfolio) strategy, a Maximize
@@ -199,6 +201,7 @@ Pause and turn on:
 - The ad of the URL is paused. The campaign's only ad: the campaign is paused instead, the ad is left as it
   is. Every ad of a campaign on the list: the ads and the campaign are paused.
 - What is already paused is left alone and not remembered as paused by this tool.
-- Turn on enables exactly what a Pause job of this tool paused (`tool_paused`). One URL of a fully paused
-  campaign turns on its ad and the campaign; the other ads stay paused. A URL this tool did not pause:
-  nothing is done and the job says so.
+- Turn on: the URL's ad is enabled if it is paused, and its campaign if that is paused, whoever paused them.
+  One URL of a fully paused campaign turns on its ad and the campaign; the other ads stay paused. You are
+  asked first when turning on a campaign would bring back other URLs whose ads are enabled. A paused ad
+  group is reported and not touched.

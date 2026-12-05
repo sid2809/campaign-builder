@@ -877,6 +877,19 @@ test('pause and turn on through the dashboard; "Read again" for an account; a jo
   let list = await (await get('/bids')).text();
   assert.match(list, /197-000-0000/);
   assert.match(list, /Read again/);
+  assert.match(list, /Read this account/, 'any account can be read, also one no job has used');
+  // A preview can be redone after the account got new ads.
+  ads.addAccountCampaign({ name: 'Brand new', limit: 2, groups: [{ name: 'g', ads: [B('brand-new')] }] });
+  const againPath = (await post('/bids/new', { account: '197-000-0000', name: 'Second pause', kind: 'pause', csv: `Final URL\n${B('only')}\n${B('later')}` })).headers.get('location')!;
+  await ticks(1);
+  assert.match(await (await get(againPath)).text(), /Read the account again and redo this preview/);
+  ads.addAccountCampaign({ name: 'Later', limit: 2, groups: [{ name: 'g', ads: [B('later')] }] });
+  const reread = await post(`${againPath}/action`, { action: 'reread' });
+  assert.match(decodeURIComponent(reread.headers.get('location')!), /The account will be read again within about a minute, and this preview redone/);
+  assert.match(await (await get(againPath)).text(), /Reading the account/);
+  await ticks(1);
+  assert.match(await (await get(againPath)).text(), /2 changes proposed for 2 rows of the file/);
+  assert.match(decodeURIComponent((await post(`${pausePath}/action`, { action: 'reread' })).headers.get('location')!), /Nothing changed: only a job that waits for you/);
   assert.equal((await post('/bids/sync', { account: 'abc' })).status, 400);
   const asked = await post('/bids/sync', { account: '197-000-0000' });
   assert.match(decodeURIComponent(asked.headers.get('location')!), /Account 197-000-0000 will be read within about a minute/);

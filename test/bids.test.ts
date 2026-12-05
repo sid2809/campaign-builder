@@ -268,17 +268,25 @@ test('bids: a current bid in the file that is not the bid in Google Ads is flagg
   assert.deepEqual([ads.limitOf(wrong.id), ads.limitOf(right.id), ads.limitOf(blank.id)], [3.3, 4, 4]);
 });
 
-test('bids: a URL that is in two campaigns is flagged on both; keywords with their own bid are flagged on a Manual CPC ad group', async () => {
-  const { ads, bids, approve, pass, target } = await setup();
-  const search = ads.addAccountCampaign({ name: 'Search', limit: 3, groups: [{ name: 'g', ads: [U('a')] }] });
-  const display = ads.addAccountCampaign({ name: 'Display', limit: 1, display: true, groups: [{ name: 'g', ads: [U('a')] }] });
+test('bids: a URL that is in two Search campaigns is flagged on both; a Display campaign is left alone; keywords with their own bid are flagged', async () => {
+  const { ads, db, bids, approve, pass, target } = await setup();
+  const one = ads.addAccountCampaign({ name: 'Search 1', limit: 3, groups: [{ name: 'g', ads: [U('a')] }] });
+  const two = ads.addAccountCampaign({ name: 'Search 2', limit: 2, groups: [{ name: 'g', ads: [U('a')] }] });
+  const display = ads.addAccountCampaign({ name: 'Display', limit: 1, display: true, groups: [{ name: 'g', ads: [U('a'), U('d')] }] });
+  const single = ads.addAccountCampaign({ name: 'Single', limit: 3, groups: [{ name: 'g', ads: [U('s')] }] });
+  ads.addAccountCampaign({ name: 'Display 2', limit: 1, display: true, groups: [{ name: 'g', ads: [U('s')] }] });
   ads.addAccountCampaign({ name: 'Manual', strategy: 'manual', groups: [{ name: 'g', bid: 2, keywordBid: true, ads: [U('k')] }] });
-  const id = await bids([[U('a'), '', 4], [U('k'), 2, 3]]);
-  assert.deepEqual([(await target(id, 'Search')).issues, (await target(id, 'Display')).issues, (await target(id, 'Display')).channel], [['multi'], ['multi'], 'DISPLAY']);
+  const id = await bids([[U('a'), '', 4], [U('k'), 2, 3], [U('s'), 3, 4], [U('d'), 1, 2]]);
+  assert.deepEqual((await db.targets(id)).map((t) => t.campaign_name).sort(), ['Manual', 'Search 1', 'Search 2', 'Single'], 'no change is proposed for a Display campaign');
+  assert.deepEqual([(await target(id, 'Search 1')).issues, (await target(id, 'Search 2')).issues], [['multi'], ['multi']]);
+  assert.deepEqual((await target(id, 'Single')).issues, [], 'a URL in one Search and one Display campaign is not "in more than one place"');
   assert.deepEqual((await target(id, 'Manual')).issues, ['keyword_bids']);
-  assert.deepEqual(await approve(id, { Search: 'apply', Display: 'skip', Manual: 'apply' }), []);
+  const outcomes = (await db.rows(id)).map((r) => r.outcome);
+  assert.match(outcomes[0], /Display campaign "Display": left alone \(bid files change Search campaigns only\)/);
+  assert.match(outcomes[3], /^Display campaign "Display": left alone/);
+  assert.deepEqual(await approve(id, { 'Search 1': 'apply', 'Search 2': 'skip', Manual: 'apply' }), []);
   await pass();
-  assert.deepEqual([ads.limitOf(search.id), ads.limitOf(display.id)], [4, 1]);
+  assert.deepEqual([ads.limitOf(one.id), ads.limitOf(two.id), ads.limitOf(single.id), ads.limitOf(display.id)], [4, 2, 4, 1]);
 });
 
 // ---------- in steps ----------
@@ -519,12 +527,13 @@ test('pause: what is already paused is left alone and not remembered as paused b
   assert.deepEqual((await app.pool.query('SELECT campaign_id FROM tool_paused')).rows.map((r) => r.campaign_id), [a.id], 'only what this tool paused is remembered');
 });
 
-test('enable: turns on exactly what a pause job of this tool paused; one URL of a fully paused campaign turns on its ad and the campaign, the rest stays paused', async () => {
+test('turn on: the URL\'s paused ad and its paused campaign are enabled, whoever paused them; one URL of a fully paused campaign leaves the other ads paused', async () => {
   const { app, ads, db, pass, sent, list, approve } = await setup();
   const one = ads.addAccountCampaign({ name: 'One ad', limit: 2, groups: [{ name: 'g', ads: [U('one')] }] });
   const every = ads.addAccountCampaign({ name: 'Every', limit: 2, groups: [{ name: 'g', ads: [U('e1'), U('e2'), U('e3')] }] });
   const byHand = ads.addAccountCampaign({ name: 'By hand', limit: 2, paused: true, groups: [{ name: 'g', ads: [U('h')] }] });
   const handAd = ads.addAccountCampaign({ name: 'Hand ad', limit: 2, groups: [{ name: 'g', ads: [{ url: U('ha'), paused: true }, U('z')] }] });
+  const on = ads.addAccountCampaign({ name: 'On', limit: 2, groups: [{ name: 'g', ads: [U('on')] }] });
   const pauseId = await list('pause', [U('one'), U('e1'), U('e2'), U('e3')]);
   await approve(pauseId);
   await pass();
@@ -532,27 +541,69 @@ test('enable: turns on exactly what a pause job of this tool paused; one URL of 
   const status = (c: { id: string }) => ads.campaignOf(c.id).fields.status;
   assert.deepEqual([status(one), status(every), ...every.ads.map(adStatus)], [3, 3, 3, 3, 3]);
   const before = sent().length;
-  const id = await list('enable', [U('one'), U('e2'), U('h'), U('ha'), U('nowhere')]);
+  const id = await list('enable', [U('one'), U('e2'), U('h'), U('ha'), U('on'), U('nowhere')]);
   const targets = await db.targets(id);
-  assert.deepEqual(targets.map((t) => `${t.kind} ${t.campaign_name}`).sort(), ['ad_enable Every', 'campaign_enable Every', 'campaign_enable One ad']);
+  assert.deepEqual(targets.map((t) => `${t.kind} ${t.campaign_name}`).sort(), ['ad_enable Every', 'ad_enable Hand ad', 'campaign_enable By hand', 'campaign_enable Every', 'campaign_enable One ad']);
+  assert.ok(targets.every((t) => t.issues.length === 0), 'no other enabled URL is brought back by any of these');
   const outcomes = (await db.rows(id)).map((r) => r.outcome);
-  assert.match(outcomes[2], /nothing to turn on: this tool did not pause its ad or its campaign/);
-  assert.match(outcomes[3], /nothing to turn on/);
-  assert.match(outcomes[4], /not found/);
+  assert.match(outcomes[4], /already on in "On": nothing to do/);
+  assert.match(outcomes[5], /not found/);
+  assert.equal(sent().length, before, 'nothing before Apply');
   assert.deepEqual(await approve(id), []);
   await pass();
   assert.deepEqual([status(one), adStatus(one.ads[0])], [2, 2]);
   assert.deepEqual([status(every), ...every.ads.map(adStatus)], [2, 3, 2, 3], 'the campaign and the asked ad are on; the other two ads stay paused');
-  assert.deepEqual([status(byHand), adStatus(handAd.ads[0])], [3, 3], 'what was paused by hand is not turned on');
-  assert.equal(sent().length - before, 3);
-  assert.equal((await app.pool.query('SELECT COUNT(*)::int AS n FROM tool_paused WHERE enabled_at IS NULL')).rows[0].n, 2);
-  // Later the next URL: only its ad (the campaign is already on and no longer on record as paused).
+  assert.deepEqual([status(byHand), adStatus(handAd.ads[0]), status(on)], [2, 2, 2], 'what was paused by hand is turned on too');
+  assert.equal(sent().length - before, 5);
+  assert.equal((await app.pool.query('SELECT COUNT(*)::int AS n FROM tool_paused WHERE enabled_at IS NULL')).rows[0].n, 2, 'the two ads still paused stay on record');
+  // Later the next URL: only its ad (the campaign is already on).
   const next = await list('enable', [U('e1'), U('one')]);
   assert.deepEqual((await db.targets(next)).map((t) => `${t.kind} ${t.campaign_name}`), ['ad_enable Every']);
-  assert.match((await db.rows(next))[1].outcome, /nothing to turn on/);
+  assert.match((await db.rows(next))[1].outcome, /already on in "One ad"/);
   await approve(next);
   await pass();
   assert.deepEqual(every.ads.map(adStatus), [2, 2, 3]);
+});
+
+test('turn on: a paused campaign with other enabled ads is flagged, because turning it on brings those URLs back; a paused ad group is reported, not touched', async () => {
+  const { ads, db, pass, sent, list, approve, target } = await setup();
+  const big = ads.addAccountCampaign({ name: 'Big', limit: 2, paused: true, groups: [{ name: 'g', ads: [{ url: U('want'), paused: true }, U('other-1'), U('other-2'), { url: U('other-3'), paused: true }] }] });
+  const grouped = ads.addAccountCampaign({ name: 'Grouped', limit: 2, groups: [{ name: 'paused group', ads: [{ url: U('pg'), paused: true }] }] });
+  ads.adGroups.find((g) => g.campaignId === grouped.id)!.status = 3;
+  const id = await list('enable', [U('want'), U('pg')]);
+  const campaign = await target(id, 'Big', 'campaign_enable');
+  assert.deepEqual([campaign.issues, campaign.other_urls], [['shared'], 2], 'the two other enabled ads would come back; the paused one would not');
+  assert.deepEqual((await target(id, 'Big', 'ad_enable')).issues, []);
+  assert.match((await db.rows(id))[1].outcome, /ad group "paused group" of "Grouped" is paused: this tool does not turn on ad groups/);
+  assert.equal((await approve(id, {})).length, 1, 'refused until you decide');
+  assert.deepEqual(await approve(id, { Big: 'skip' }), []);
+  await pass();
+  const adStatus = (adId: string) => ads.ads.find((a) => a.id === adId)!.status;
+  assert.deepEqual([ads.campaignOf(big.id).fields.status, adStatus(big.ads[0])], [3, 2], 'skipped: the campaign stays paused; the ad itself is turned on');
+  assert.equal(adStatus(grouped.ads[0]), 2);
+  assert.equal(ads.adGroups.find((g) => g.campaignId === grouped.id)!.status, 3, 'the ad group is not touched');
+  assert.equal(sent().length, 2);
+});
+
+test('the account can be read again at any time: new ads are found, and a preview can be redone', async () => {
+  const { app, ads, db, pass, bids, target } = await setup();
+  ads.addAccountCampaign({ name: 'Old', limit: 3, groups: [{ name: 'g', ads: [U('old')] }] });
+  const id = await bids([[U('old'), 3, 4], [U('new'), 3, 4]]);
+  assert.match((await db.rows(id))[1].outcome, /not found/);
+  ads.addAccountCampaign({ name: 'New', limit: 3, groups: [{ name: 'g', ads: [U('new')] }] });
+  // A job that waits for you: its account is read again and its preview redone.
+  await db.setJob(id, 'new');
+  const queries = ads.queries.length;
+  await pass();
+  assert.equal(ads.queries.length - queries, 2);
+  assert.equal((await db.job(id))!.status, 'review');
+  assert.deepEqual((await db.targets(id)).map((t) => t.campaign_name), ['Old', 'New']);
+  assert.equal((await target(id, 'New')).live_micros, M(3));
+  // Read on its own, without a job, also for an account no job has used yet.
+  await db.requestSync('938-000-0000');
+  await pass();
+  assert.deepEqual((await db.accounts()).map((a) => [a.account, a.ads, a.requested]), [['1970000000', 2, false], ['9380000000', 2, false]]);
+  assert.equal((await app.pool.query('SELECT COUNT(*)::int AS n FROM url_map')).rows[0].n, 4);
 });
 
 // ---------- with the rest of the app ----------
