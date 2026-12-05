@@ -636,13 +636,25 @@ export interface BidDeps {
   adsFor(customerId: string): AdsPort;
 }
 
+let quotaSaid = '';
+
 // One pass over everything bid-related. Never throws: an error is logged and tried again on the next pass.
 export async function tickBids(deps: BidDeps): Promise<void> {
   const { app } = deps;
   const db = new BidDb(app);
   try {
     const quotaUntil = await app.getSetting('google_quota_until');
-    if (quotaUntil && Date.parse(quotaUntil) > Date.now()) return;
+    if (quotaUntil && Date.parse(quotaUntil) > Date.now()) {
+      // Said once per wait, and only when something is waiting.
+      if (quotaSaid !== quotaUntil) {
+        const waiting = (await app.pool.query("SELECT (SELECT COUNT(*) FROM account_sync WHERE requested) + (SELECT COUNT(*) FROM bid_jobs WHERE status = 'new') + (SELECT COUNT(*) FROM bid_targets WHERE state = 'waiting' AND next_at <= now()) AS n")).rows[0].n;
+        if (Number(waiting) > 0) {
+          quotaSaid = quotaUntil;
+          log(`bids: waiting until ${quotaUntil}: Google's daily limit is used up (${waiting} thing(s) to do then)`);
+        }
+      }
+      return;
+    }
 
     // Read the accounts that were asked for, or that a new job waits for.
     const fresh = await db.jobsWithStatus('new');

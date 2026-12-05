@@ -67,6 +67,14 @@ function issueText(t: TargetRow, issue: Issue): string {
 export function bidsPages(app: AppDb) {
   const db = new BidDb(app);
 
+  // While Google's daily limit is used up the worker reads no account and makes no change. `pending` says
+  // what is waiting, so the note only shows when something is.
+  async function limitNote(pending: string): Promise<string> {
+    const until = await app.getSetting('google_quota_until');
+    if (!pending || !until || !(Date.parse(until) > Date.now())) return '';
+    return `<div class="note warn"><b>Waiting: Google's daily API limit is used up.</b> ${esc(pending)} at ${fmtDate(until)}, when Google allows requests again. Nothing is lost, and you do not need to do anything.</div>`;
+  }
+
   async function knownAccounts(): Promise<string[]> {
     const fromRuns = (await app.pool.query("SELECT DISTINCT settings->>'account' AS account FROM runs")).rows.map((r) => String(r.account ?? ''));
     const fromDomains = (await app.domains()).map((d) => d.defaults.account ?? '');
@@ -76,6 +84,10 @@ export function bidsPages(app: AppDb) {
   async function listPage(message: string): Promise<string> {
     const jobs = await db.jobs();
     const accounts = await db.accounts();
+    const reading = accounts.filter((a) => a.requested).length + jobs.filter((j) => j.status === 'new').length;
+    const changing = jobs.filter((j) => j.status === 'active' && j.waiting > 0).length;
+    const waitingFor = [reading > 0 ? 'reading the account' : '', changing > 0 ? `the changes of ${plural(changing, 'job')}` : ''].filter(Boolean).join(' and ');
+    const limit = await limitNote(waitingFor ? `What is waiting (${waitingFor}) carries on` : '');
     const jobRows = jobs
       .map((j) => {
         const [text, tone] = STATUS_TEXT[j.status];
@@ -87,7 +99,7 @@ export function bidsPages(app: AppDb) {
     const accountRows = accounts
       .map(
         (a) => `<tr><td class="num" style="font-weight:600">${esc(showAccount(a.account))}</td><td class="num">${a.ads.toLocaleString('en-US')}</td>
-<td>${a.synced_at ? fmtDate(a.synced_at) : '<span class="muted">not read yet</span>'}${a.requested ? ` ${pill('reading within a minute', 'n')}` : ''}${a.error ? `<div class="small" style="color:var(--bad)">Could not be read: ${esc(a.error)}</div>` : ''}${a.note ? `<div class="muted small">${esc(a.note)}</div>` : ''}</td>
+<td>${a.synced_at ? fmtDate(a.synced_at) : '<span class="muted">not read yet</span>'}${a.requested ? ` ${pill(limit ? "waiting for Google's limit" : 'reading within a minute', limit ? 'warn' : 'n')}` : ''}${a.error ? `<div class="small" style="color:var(--bad)">Could not be read: ${esc(a.error)}</div>` : ''}${a.note ? `<div class="muted small">${esc(a.note)}</div>` : ''}</td>
 <td><form class="inline" method="post" action="/bids/sync"><input type="hidden" name="account" value="${esc(a.account)}"><button class="mini"${a.requested ? ' disabled' : ''}>Read again</button></form></td></tr>`,
       )
       .join('');
@@ -95,7 +107,7 @@ export function bidsPages(app: AppDb) {
       'Bids',
       'bids',
       `${head('Bids', 'Change bids, pause ads or turn them back on by URL, from a file. Nothing reaches Google Ads before you press Apply on a job.', `<a class="btn" href="/bids/new">${icon('plus')}New job</a>`, { icon: 'sliders' })}
-${message ? `<div class="note ok">${esc(message)}</div>` : ''}
+${message ? `<div class="note ok">${esc(message)}</div>` : ''}${limit}
 <div class="bento">
 ${tile(`<h2>Jobs</h2>${jobs.length === 0 ? '<p class="muted">No job yet. A job is one file for one account.</p>' : `<div class="scroll"><table><thead><tr><th>Job</th><th>Status</th><th class="num">Changes</th><th class="num">Still to do</th><th></th></tr></thead><tbody>${jobRows}</tbody></table></div>`}`)}
 ${tile(
@@ -182,6 +194,10 @@ document.getElementById('file').addEventListener('change', function () {
 ${message ? `<div class="note ok">${esc(message)}</div>` : ''}${problems.length > 0 ? `<div class="note bad"><b>Not applied.</b><ul>${problems.map((p) => `<li>${esc(p)}</li>`).join('')}</ul></div>` : ''}`;
 
     if (job.status === 'new') {
+      const limit = await limitNote('The account is read');
+      if (limit) {
+        return page(job.name, 'bids', `${top}${limit}<div class="bento">${tile(`<h2>Waiting to read the account</h2><p>Account <span class="num">${esc(showAccount(job.account))}</span> is read as soon as Google allows requests again; then the ${plural(rows.length, 'row')} of the file are matched and the preview appears here.</p><div class="row">${action('delete', 'Delete this job', 'quiet')}</div>`)}</div>`);
+      }
       return page(
         job.name,
         'bids',
@@ -246,23 +262,26 @@ document.querySelectorAll('[data-all]').forEach(function (b) {
     const counts = (state: TargetRow['state']) => targets.filter((t) => t.state === state).length;
     const attention = targets.filter((t) => t.state === 'stopped' || t.state === 'failed');
     const nextDue = targets.filter((t) => t.state === 'waiting' && t.next_at).map((t) => t.next_at!.getTime()).sort((a, b) => a - b)[0];
+    const dueNow = job.status === 'active' && nextDue !== undefined && nextDue <= Date.now() + 60_000;
+    const limit = await limitNote(dueNow ? 'The changes that are due are made' : '');
+    const working = dueNow && !limit;
     const progressRows = [...attention, ...targets.filter((t) => t.state === 'waiting'), ...targets.filter((t) => !['stopped', 'failed', 'waiting'].includes(t.state))]
       .map((t) => {
         const [text, tone] = STATE_TEXT[t.state];
         const bid = job.kind === 'bids' ? `<td class="num">${money(t.live_micros)}</td><td class="num">${money(t.last_set_micros ?? (t.state === 'done' ? t.target_micros : t.live_micros))}</td><td class="num"><b>${money(t.target_micros)}</b></td><td class="num">${t.steps_done}</td>` : '';
-        const next = t.state === 'waiting' && t.next_at ? (t.next_at.getTime() <= Date.now() ? 'within a minute' : fmtDate(t.next_at)) : '';
+        const next = t.state === 'waiting' && t.next_at ? (t.next_at.getTime() <= Date.now() ? (limit ? "when Google's limit allows" : 'within a minute') : fmtDate(t.next_at)) : '';
         return `<tr><td>${place(t)}<div style="margin-top:4px">${urlList(t.urls)}</div></td><td>${TARGET_LABEL[t.kind]}</td>${bid}<td>${pill(text, tone)}${next ? `<div class="muted small">next: ${next}</div>` : ''}${t.reason ? `<div class="${t.state === 'stopped' || t.state === 'failed' ? 'small" style="color:var(--bad)' : 'muted small'}">${esc(t.reason)}</div>` : ''}</td></tr>`;
       })
       .join('');
-    const working = job.status === 'active' && nextDue !== undefined && nextDue <= Date.now() + 60_000;
+
     return page(
       job.name,
       'bids',
-      `${top}<div class="bento">
+      `${top}${limit}<div class="bento">
 ${tile(
   `<div class="row between"><div style="min-width:0;flex:1"><h2 style="margin:0">${job.status === 'active' ? 'In progress' : statusText}</h2>
 <p style="margin:6px 0 0">${counts('done')} done · ${counts('waiting')} on their way · ${counts('skipped')} not changed${counts('replaced') > 0 ? ` · ${counts('replaced')} replaced by a newer job` : ''}${attention.length > 0 ? ` · <b style="color:var(--bad)">${attention.length} need a look</b>` : ''}</p>
-<p class="muted small" style="margin:4px 0 0">${settingsLine}${job.status === 'active' && nextDue !== undefined ? ` Next step: ${nextDue <= Date.now() ? 'within a minute' : fmtDate(new Date(nextDue))}.` : ''} Applied ${fmtDate(job.applied_at)}.</p>
+<p class="muted small" style="margin:4px 0 0">${settingsLine}${job.status === 'active' && nextDue !== undefined ? ` Next step: ${nextDue <= Date.now() ? (limit ? "when Google's limit allows" : 'within a minute') : fmtDate(new Date(nextDue))}.` : ''} Applied ${fmtDate(job.applied_at)}.</p>
 <p class="muted small" id="auto-update" data-working="${working ? '1' : '0'}" style="margin:4px 0 0">${working ? 'This page updates by itself while a change is due.' : ''}</p></div>
 <div class="row">${job.status === 'active' ? action('stop', 'Stop this job', 'quiet') : ''}</div></div>`,
 )}

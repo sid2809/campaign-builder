@@ -909,3 +909,40 @@ test('pause and turn on through the dashboard; "Read again" for an account; a jo
   assert.match(page, /The job could not be prepared/);
   assert.match(page, /The account could not be read: authorization_error\.24: The customer is not enabled\./);
 });
+
+test('Bids pages say when they wait for Google\'s daily limit, and only when something is waiting', async () => {
+  const { app, ads, get, post, login, ticks } = await start();
+  await login();
+  ads.addAccountCampaign({ name: 'Only', limit: 2, groups: [{ name: 'g', ads: [B('only')] }] });
+  const until = new Date(Date.now() + 5 * 3600 * 1000).toISOString();
+  await app.setSetting('google_quota_until', until);
+  assert.doesNotMatch(await (await get('/bids')).text(), /Google(?:'|&#39;)s daily API limit is used up/, 'nothing is waiting: no note');
+  await post('/bids/sync', { account: '212-958-1495' });
+  await ticks(2);
+  let list = await (await get('/bids')).text();
+  assert.match(list, /Waiting: Google(?:'|&#39;)s daily API limit is used up\.<\/b> What is waiting \(reading the account\) carries on at /);
+  assert.match(list, /waiting for Google(?:'|&#39;)s limit/);
+  assert.doesNotMatch(list, /reading within a minute/);
+  assert.equal(ads.queries.length, 0, 'nothing is asked of Google while its limit is reached');
+  const path = (await post('/bids/new', { ...BID_FORM, increase: 'once', csv: `Final URL,Current bid,New bid\n${B('only')},2,3` })).headers.get('location')!;
+  await ticks(1);
+  let page = await (await get(path)).text();
+  assert.match(page, /Waiting to read the account/);
+  assert.match(page, /The account is read at /);
+  assert.doesNotMatch(page, /id="auto-update"/, 'no auto-update while waiting for hours');
+  // The limit is back: everything carries on by itself.
+  await app.setSetting('google_quota_until', new Date(Date.now() - 1000).toISOString());
+  await ticks(1);
+  list = await (await get('/bids')).text();
+  assert.doesNotMatch(list, /Google(?:'|&#39;)s daily API limit is used up/);
+  page = await (await get(path)).text();
+  assert.match(page, /Preview: nothing has been changed/);
+  await post(`${path}/action`, { action: 'apply' });
+  await app.setSetting('google_quota_until', until);
+  await ticks(1);
+  page = await (await get(path)).text();
+  assert.match(page, /The changes that are due are made at /);
+  assert.match(page, /next: when Google(?:'|&#39;)s limit allows/);
+  assert.equal(ads.calls.length, 0);
+  assert.match(await (await get('/bids')).text(), /What is waiting \(the changes of 1 job\) carries on at /);
+});
