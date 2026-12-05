@@ -11,6 +11,8 @@ import { listProblems, loadLists, namesOf, type Lists } from './lists.ts';
 import { big, brand, dot, esc, fmtDate, fmtDay, head, icon, kv, metaLine, page, pill, plural, problemsBox, ring, searchBox, settingsFields, showAccount, showDomain, statusChip, statusTone, tile } from './views.ts';
 import { log } from './log.ts';
 
+import { bidsPages } from './bidsweb.ts';
+
 export interface WebOptions {
   password: string;
   secret?: string;
@@ -104,6 +106,7 @@ export function createWeb(app: AppDb, options: WebOptions): Server {
     return safeEqual(mac, sign(expires));
   };
   const failures: number[] = []; // times of failed sign-ins (all visitors together)
+  const bids = bidsPages(app);
 
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const url = new URL(req.url ?? '/', 'http://localhost');
@@ -143,6 +146,11 @@ export function createWeb(app: AppDb, options: WebOptions): Server {
     // ---------- runs list ----------
     const listView = { filter: q('filter'), search: q('q').trim(), pageNumber: Math.max(1, Number(q('page')) || 1), message: q('msg') };
     if (path === '/' && method === 'GET') return send(200, await overviewPage(listView));
+
+    // ---------- bids ----------
+    if (path === '/bids' || path.startsWith('/bids/')) {
+      return bids({ path, method, q, send, redirect, form: () => readForm(req), refreshScript: RUN_PAGE_REFRESH_SCRIPT, fail: (status, message) => { throw new HttpError(status, message); } });
+    }
 
     // ---------- speed ----------
     if (path === '/speed' && method === 'GET') return send(200, await speedPage(q('msg')));

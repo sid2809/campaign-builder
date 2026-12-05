@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { services } from 'google-ads-api';
+import { enums, services } from 'google-ads-api';
 import { AdsError, type AdsPort, type Operation } from '../src/ads.ts';
 import type { BatchClient, BatchRequest, BatchResult } from '../src/copy.ts';
 import { AppDb } from '../src/db.ts';
@@ -83,9 +83,10 @@ export class FakeAds implements AdsPort {
   labels = new Map<string, string>(); // name -> resource
   campaigns: FakeCampaign[] = [];
   budgets = new Map<string, number>();
-  adGroups: { id: string; name: string; campaignId: string }[] = [];
+  adGroups: { id: string; name: string; campaignId: string; status?: number; cpc?: number; keywordBid?: boolean }[] = [];
   keywords: { adGroupId: string; text: string; matchType: number }[] = [];
-  ads: { id: string; adGroupId: string; url: string; headlines: string[]; path1?: string; path2?: string }[] = [];
+  ads: { id: string; adGroupId: string; url: string; headlines: string[]; path1?: string; path2?: string; status?: number }[] = [];
+  failResource: string | undefined; // Google rejects any update of this resource name
   failPath: string | undefined; // Google rejects any ad whose first display path part is this
   failLists = false; // the country list query fails (as for an account that may not be asked)
   failAdUrl: string | undefined; // Google rejects the ad with this final URL
@@ -101,6 +102,44 @@ export class FakeAds implements AdsPort {
     const id = String(this.next++);
     this.campaigns.push({ id, resource: `customers/1/campaigns/${id}`, fields: { name }, budgetMicros: 0, locations: [], languages: [], labels: [], removed: false });
     return id;
+  }
+  // A campaign as an account already has it (not made by this app): for the bid, pause and enable tests.
+  // Bids are in the account's currency (4.5 = 4,500,000 micros).
+  addAccountCampaign(spec: { name: string; strategy?: 'max_clicks' | 'manual' | 'target_cpa'; limit?: number; portfolio?: boolean; paused?: boolean; display?: boolean; groups: { name: string; bid?: number; keywordBid?: boolean; ads: (string | { url: string; paused?: boolean })[] }[] }): { id: string; groups: string[]; ads: string[] } {
+    const id = String(this.next++);
+    const strategy = spec.strategy ?? 'max_clicks';
+    const fields: Record<string, any> = {
+      name: spec.name,
+      status: spec.paused ? enums.CampaignStatus.PAUSED : enums.CampaignStatus.ENABLED,
+      advertising_channel_type: spec.display ? enums.AdvertisingChannelType.DISPLAY : enums.AdvertisingChannelType.SEARCH,
+      bidding_strategy_type: strategy === 'max_clicks' ? enums.BiddingStrategyType.TARGET_SPEND : strategy === 'manual' ? enums.BiddingStrategyType.MANUAL_CPC : enums.BiddingStrategyType.TARGET_CPA,
+    };
+    if (strategy === 'max_clicks' && spec.limit !== undefined) fields.target_spend = { cpc_bid_ceiling_micros: Math.round(spec.limit * 1_000_000) };
+    if (spec.portfolio) fields.bidding_strategy = 'customers/1/biddingStrategies/77';
+    this.campaigns.push({ id, resource: `customers/1/campaigns/${id}`, fields, budgetMicros: 0, locations: [], languages: [], labels: [], removed: false });
+    const groups: string[] = [];
+    const ads: string[] = [];
+    for (const g of spec.groups) {
+      const groupId = String(this.next++);
+      groups.push(groupId);
+      this.adGroups.push({ id: groupId, name: g.name, campaignId: id, cpc: g.bid === undefined ? undefined : Math.round(g.bid * 1_000_000), keywordBid: g.keywordBid });
+      for (const a of g.ads) {
+        const adId = String(this.next++);
+        ads.push(adId);
+        this.ads.push({ id: adId, adGroupId: groupId, url: typeof a === 'string' ? a : a.url, headlines: [], status: typeof a !== 'string' && a.paused ? enums.AdGroupAdStatus.PAUSED : enums.AdGroupAdStatus.ENABLED });
+      }
+    }
+    return { id, groups, ads };
+  }
+  campaignOf(id: string): FakeCampaign {
+    return this.campaigns.find((c) => c.id === id)!;
+  }
+  limitOf(id: string): number | undefined {
+    const micros = this.campaignOf(id).fields.target_spend?.cpc_bid_ceiling_micros;
+    return micros === undefined ? undefined : micros / 1_000_000;
+  }
+  strategyOf(c: FakeCampaign): number {
+    return c.fields.bidding_strategy_type ?? (c.fields.target_spend ? enums.BiddingStrategyType.TARGET_SPEND : enums.BiddingStrategyType.MANUAL_CPC);
   }
   live(): FakeCampaign[] {
     return this.campaigns.filter((c) => !c.removed && !String(c.fields.name).startsWith('Ads Buddy AI preflight test'));
@@ -125,9 +164,10 @@ export class FakeAds implements AdsPort {
     }
     const failures = operations.flatMap((op, index) => {
       const r = op.resource as any;
-      if (op.entity === 'ad_group_ad' && r.ad.final_urls[0] === this.failAdUrl) return [{ index, message: 'A policy was violated.', code: 'policy_violation_error.2' }];
-      if (op.entity === 'ad_group_ad' && this.failPath && r.ad.responsive_search_ad.path1 === this.failPath) return [{ index, message: 'The path is not allowed.', code: 'ad_error.44' }];
+      if (op.entity === 'ad_group_ad' && op.operation === 'create' && r.ad.final_urls[0] === this.failAdUrl) return [{ index, message: 'A policy was violated.', code: 'policy_violation_error.2' }];
+      if (op.entity === 'ad_group_ad' && op.operation === 'create' && this.failPath && r.ad.responsive_search_ad.path1 === this.failPath) return [{ index, message: 'The path is not allowed.', code: 'ad_error.44' }];
       if (op.entity === 'ad_group_criterion' && r.keyword?.text === this.failKeyword) return [{ index, message: 'Keyword not allowed.', code: 'policy_violation_error.2' }];
+      if (op.operation === 'update' && this.failResource && r.resource_name === this.failResource) return [{ index, message: 'The bid is not allowed.', code: 'bidding_error.17' }];
       if (op.entity === 'campaign' && op.operation === 'update' && this.failUpdateOf && String(r.resource_name).endsWith(`/${this.failUpdateOf}`)) return [{ index, message: 'Resource was not found.', code: 'mutate_error.3' }];
       if (op.operation === 'remove' && this.failRemove && !String(op.resource).includes('preflight')) return [{ index, message: 'The operation is not allowed for removed resources.', code: 'operation_access_denied_error.11' }];
       if (op.entity === 'campaign' && op.operation === 'create' && this.campaigns.some((c) => !c.removed && c.fields.name === r.name)) {
@@ -149,6 +189,18 @@ export class FakeAds implements AdsPort {
         return name;
       }
       const r = op.resource as Record<string, any>;
+      if (op.operation === 'update' && op.entity === 'ad_group') {
+        const group = this.adGroups.find((g) => g.id === String(r.resource_name).split('/').pop())!;
+        if (r.cpc_bid_micros !== undefined) group.cpc = r.cpc_bid_micros;
+        if (r.status !== undefined) group.status = r.status;
+        return r.resource_name;
+      }
+      if (op.operation === 'update' && op.entity === 'ad_group_ad') {
+        const [groupId, adId] = String(r.resource_name).split('/').pop()!.split('~');
+        const ad = this.ads.find((a) => a.id === adId && a.adGroupId === groupId)!;
+        if (r.status !== undefined) ad.status = r.status;
+        return r.resource_name;
+      }
       if (op.operation === 'update') {
         const campaign = this.campaigns.find((c) => c.id === String(r.resource_name).split('/').pop())!;
         Object.assign(campaign.fields, { ...r, resource_name: campaign.resource });
@@ -209,6 +261,30 @@ export class FakeAds implements AdsPort {
   async query(gaql: string): Promise<Record<string, any>[]> {
     this.queries.push(gaql);
     const quoted = [...gaql.matchAll(/'((?:[^'\\]|\\.)*)'/g)].map((m) => m[1].replace(/\\'/g, "'"));
+    // ---------- the Bids page's queries ----------
+    const inList = (field: string) => (gaql.match(new RegExp(`${field.replace(/\./g, '\\.')} IN \\(([^)]*)\\)`))?.[1] ?? '').split(',').map((x) => x.trim());
+    const campaignRow = (c: FakeCampaign) => ({ id: c.id, name: c.fields.name, status: c.fields.status ?? enums.CampaignStatus.ENABLED, advertising_channel_type: c.fields.advertising_channel_type ?? enums.AdvertisingChannelType.SEARCH, bidding_strategy_type: this.strategyOf(c), bidding_strategy: c.fields.bidding_strategy, target_spend: c.fields.target_spend });
+    if (gaql.startsWith('SELECT ad_group_ad.ad.id, ad_group_ad.ad.final_urls, ad_group_ad.status, ad_group.id')) {
+      return this.ads.flatMap((a) => {
+        const g = this.adGroups.find((x) => x.id === a.adGroupId)!;
+        const c = this.campaignOf(g.campaignId);
+        if (c.removed) return [];
+        return [{ ad_group_ad: { ad: { id: a.id, final_urls: [a.url] }, status: a.status ?? enums.AdGroupAdStatus.ENABLED }, ad_group: { id: g.id, name: g.name, status: g.status ?? enums.AdGroupStatus.ENABLED, cpc_bid_micros: g.cpc ?? 0 }, campaign: campaignRow(c) }];
+      });
+    }
+    if (gaql.includes('ad_group_criterion.cpc_bid_micros > 0')) return this.adGroups.filter((g) => g.keywordBid).map((g) => ({ ad_group: { id: g.id } }));
+    if (gaql.startsWith('SELECT campaign.id, campaign.status, campaign.bidding_strategy_type')) {
+      const wanted = inList('campaign.id');
+      return this.campaigns.filter((c) => !c.removed && wanted.includes(c.id)).map((c) => ({ campaign: campaignRow(c) }));
+    }
+    if (gaql.startsWith('SELECT ad_group.id, ad_group.status, ad_group.cpc_bid_micros')) {
+      const wanted = inList('ad_group.id');
+      return this.adGroups.filter((g) => wanted.includes(g.id) && !this.campaignOf(g.campaignId).removed).map((g) => ({ ad_group: { id: g.id, status: g.status ?? enums.AdGroupStatus.ENABLED, cpc_bid_micros: g.cpc ?? 0 }, campaign: { bidding_strategy_type: this.strategyOf(this.campaignOf(g.campaignId)) } }));
+    }
+    if (gaql.startsWith('SELECT ad_group.id, ad_group_ad.ad.id, ad_group_ad.status FROM ad_group_ad')) {
+      const wanted = inList('ad_group_ad.ad.id');
+      return this.ads.filter((a) => wanted.includes(a.id)).map((a) => ({ ad_group: { id: a.adGroupId }, ad_group_ad: { ad: { id: a.id }, status: a.status ?? enums.AdGroupAdStatus.ENABLED } }));
+    }
     if (gaql.includes('FROM customer')) return [{ customer: { currency_code: this.currency, auto_tagging_enabled: true, descriptive_name: 'Test account' } }];
     if (gaql.includes('FROM geo_target_constant')) {
       if (this.failLists) throw new AdsError([{ index: undefined, message: 'Not allowed for this customer.', code: 'authorization_error.2' }], 'lists');

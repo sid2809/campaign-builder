@@ -106,6 +106,122 @@ ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS uploaded_at TIMESTAMPTZ;
 -- 'added'; 'failed' with the reason when Google refused the request for another cause. NULL: nothing in reserve.
 ALTER TABLE articles ADD COLUMN IF NOT EXISTS reserve_status TEXT;
 ALTER TABLE articles ADD COLUMN IF NOT EXISTS reserve_error TEXT;
+-- ---------- bid changes, pausing and enabling by URL ----------
+-- Which ad shows which URL, and where that ad's bid lives, per account. Rewritten whole at every refresh.
+CREATE TABLE IF NOT EXISTS url_map (
+  account TEXT NOT NULL,
+  ad_id TEXT NOT NULL,
+  ad_group_id TEXT NOT NULL,
+  campaign_id TEXT NOT NULL,
+  final_url TEXT NOT NULL,
+  url_key TEXT NOT NULL,
+  ad_status TEXT NOT NULL,
+  ad_group_name TEXT NOT NULL,
+  ad_group_status TEXT NOT NULL,
+  ad_group_cpc_micros BIGINT,
+  campaign_name TEXT NOT NULL,
+  campaign_status TEXT NOT NULL,
+  channel TEXT NOT NULL DEFAULT '',
+  strategy TEXT NOT NULL,
+  portfolio BOOLEAN NOT NULL DEFAULT false,
+  ceiling_micros BIGINT,
+  keyword_bids BOOLEAN NOT NULL DEFAULT false,
+  PRIMARY KEY (account, ad_group_id, ad_id, url_key)
+);
+CREATE INDEX IF NOT EXISTS url_map_key ON url_map (account, url_key);
+CREATE INDEX IF NOT EXISTS url_map_campaign ON url_map (account, campaign_id);
+CREATE TABLE IF NOT EXISTS account_sync (
+  account TEXT PRIMARY KEY,
+  requested BOOLEAN NOT NULL DEFAULT false,
+  synced_at TIMESTAMPTZ,
+  ads INTEGER NOT NULL DEFAULT 0,
+  note TEXT NOT NULL DEFAULT '',
+  error TEXT NOT NULL DEFAULT ''
+);
+-- A job: one uploaded file for one account. kind: bids | pause | enable.
+-- status: new (waiting for the worker to read the account) -> review (waiting for you) -> active -> done | stopped; or error.
+CREATE TABLE IF NOT EXISTS bid_jobs (
+  id SERIAL PRIMARY KEY,
+  account TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  name TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'new',
+  settings JSONB NOT NULL DEFAULT '{}',
+  note TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  previewed_at TIMESTAMPTZ,
+  applied_at TIMESTAMPTZ
+);
+CREATE TABLE IF NOT EXISTS bid_job_rows (
+  job_id INTEGER NOT NULL REFERENCES bid_jobs(id) ON DELETE CASCADE,
+  row_number INTEGER NOT NULL,
+  url TEXT NOT NULL,
+  url_key TEXT NOT NULL,
+  current_micros BIGINT,
+  new_micros BIGINT,
+  problem TEXT NOT NULL DEFAULT '',
+  outcome TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (job_id, row_number)
+);
+-- One thing a job changes: a campaign's bid limit, an ad group's bid, or the status of an ad or a campaign.
+-- state: preview -> waiting (approved, the worker acts when next_at is due) -> done | stopped | failed | skipped | replaced.
+CREATE TABLE IF NOT EXISTS bid_targets (
+  id SERIAL PRIMARY KEY,
+  job_id INTEGER NOT NULL REFERENCES bid_jobs(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL,
+  resource TEXT NOT NULL,
+  campaign_id TEXT NOT NULL,
+  campaign_name TEXT NOT NULL,
+  ad_group_id TEXT,
+  ad_group_name TEXT,
+  ad_id TEXT,
+  channel TEXT NOT NULL DEFAULT '',
+  urls JSONB NOT NULL DEFAULT '[]',
+  other_urls INTEGER NOT NULL DEFAULT 0,
+  live_micros BIGINT,
+  file_current_micros BIGINT,
+  target_micros BIGINT,
+  choices JSONB NOT NULL DEFAULT '[]',
+  issues JSONB NOT NULL DEFAULT '[]',
+  decision TEXT NOT NULL DEFAULT '',
+  state TEXT NOT NULL DEFAULT 'preview',
+  reason TEXT NOT NULL DEFAULT '',
+  expected_micros BIGINT,
+  last_set_micros BIGINT,
+  pending_micros BIGINT,
+  in_flight BOOLEAN NOT NULL DEFAULT false,
+  steps_done INTEGER NOT NULL DEFAULT 0,
+  next_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS bid_targets_job ON bid_targets (job_id);
+CREATE INDEX IF NOT EXISTS bid_targets_due ON bid_targets (state, next_at);
+-- Every change the tool made (or tried), kept even when its job is deleted.
+CREATE TABLE IF NOT EXISTS bid_log (
+  id SERIAL PRIMARY KEY,
+  job_id INTEGER NOT NULL,
+  target_id INTEGER,
+  account TEXT NOT NULL,
+  at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  action TEXT NOT NULL,
+  resource TEXT NOT NULL,
+  label TEXT NOT NULL DEFAULT '',
+  old_micros BIGINT,
+  new_micros BIGINT,
+  result TEXT NOT NULL
+);
+-- What a pause job paused, so that an enable job turns back on exactly that and nothing else.
+CREATE TABLE IF NOT EXISTS tool_paused (
+  id SERIAL PRIMARY KEY,
+  account TEXT NOT NULL,
+  level TEXT NOT NULL,
+  resource TEXT NOT NULL,
+  campaign_id TEXT NOT NULL,
+  ad_id TEXT,
+  job_id INTEGER NOT NULL,
+  paused_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  enabled_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS tool_paused_open ON tool_paused (account, resource) WHERE enabled_at IS NULL;
 CREATE INDEX IF NOT EXISTS ops_ts ON ops (ts);
 CREATE INDEX IF NOT EXISTS articles_campaign ON articles (run_id, campaign);
 `;
@@ -274,7 +390,10 @@ export class AppDb {
           FROM articles GROUP BY run_id, copy_status, ad_status) a),
         (SELECT coalesce(md5(string_agg(concat_ws(':', run_id, name, wave, status, attempts, coalesce(requested, ''), coalesce(campaign_id, ''), coalesce(enabled_at::text, '')), ',' ORDER BY run_id, name)), '') FROM campaigns),
         (SELECT coalesce(string_agg(id || ':' || status, ',' ORDER BY id), '') FROM batches),
-        (SELECT coalesce(string_agg(key || '=' || value, ',' ORDER BY key), '') FROM app_settings WHERE key IN ('google_quota_until', 'google_lists_error'))
+        (SELECT coalesce(string_agg(key || '=' || value, ',' ORDER BY key), '') FROM app_settings WHERE key IN ('google_quota_until', 'google_lists_error')),
+        (SELECT coalesce(string_agg(id || ':' || status, ',' ORDER BY id), '') FROM bid_jobs),
+        (SELECT coalesce(string_agg(x, ',' ORDER BY x), '') FROM (SELECT concat_ws(':', job_id, state, count(*), sum(steps_done), count(*) FILTER (WHERE in_flight), count(pending_micros)) AS x FROM bid_targets GROUP BY job_id, state) t),
+        (SELECT coalesce(string_agg(account || ':' || requested || ':' || coalesce(synced_at::text, ''), ',' ORDER BY account), '') FROM account_sync)
       )) AS code`);
     return rows[0].code;
   }

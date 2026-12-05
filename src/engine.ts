@@ -14,6 +14,7 @@ import { IDLE_STAY_MINUTES, SYNC_WHILE_UPLOADING_MINUTES, UPLOAD_SLICE_SECONDS, 
 import type { RunSettings } from './settings.ts';
 import { ensureLists } from './lists.ts';
 import { log } from './log.ts';
+import { tickBids } from './bids.ts';
 
 export interface Deps {
   app: AppDb;
@@ -309,6 +310,8 @@ export async function tickAll(deps: Deps): Promise<boolean> {
   } catch (error) {
     log(`lists: error: ${(error as Error).message}`);
   }
+  // Bid changes, pauses and enables asked for on the Bids page: before the uploads, like every click.
+  await tickBids(deps);
   const active = await deps.app.activeRuns();
   const requested = await deps.app.pool.query("SELECT run_id FROM run_state WHERE key = 'sync_requested' AND value = '1'");
   // The run whose last upload is oldest goes first, so runs that share an account's speed limit take turns.

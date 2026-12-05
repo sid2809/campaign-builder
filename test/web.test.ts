@@ -717,3 +717,182 @@ test('main keyword first: the choice on the New run form, the reserve tile, "Add
   const other = (await app.runs()).find((r) => r.name === 'Other list')!;
   assert.doesNotMatch(await (await get(`/runs/${other.id}`)).text(), /Reserve keywords<\/h2>/);
 });
+
+// ---------- Bids pages ----------
+const BID_FORM = { account: '197-000-0000', name: 'Revenue list', kind: 'bids', increase: 'steps', decrease: 'once', stepPercent: '20', gapDays: '2' };
+const B = (slug: string) => `https://ponly.com/kitchen/${slug}/`;
+
+test('Bids pages need the password; the top bar links to Bids', async () => {
+  const { get, post, login } = await start();
+  for (const path of ['/bids', '/bids/new', '/bids/1', '/bids/1/report.csv', '/bids/1/log.csv']) {
+    const r = await get(path);
+    assert.equal(r.status, 303, path);
+    assert.equal(r.headers.get('location'), '/login');
+  }
+  assert.equal((await post('/bids/new', BID_FORM)).headers.get('location'), '/login');
+  assert.equal((await post('/bids/1/action', { action: 'apply' })).headers.get('location'), '/login');
+  await login();
+  const home = await (await get('/')).text();
+  assert.match(home, /<a href="\/bids" class="">Bids<\/a>/);
+  const list = await (await get('/bids')).text();
+  assert.match(list, /No job yet/);
+  assert.match(list, /<a href="\/bids" class="on">Bids<\/a>/);
+  assert.equal((await get('/bids/99')).status, 404);
+  assert.equal((await get('/bids/nope')).status, 404);
+});
+
+test('New job: every wrong field is named and nothing is created; a good file creates the job and changes nothing', async () => {
+  const { app, ads, get, post, login } = await start();
+  await login();
+  const form = await (await get('/bids/new')).text();
+  assert.match(form, /name="increase" value="once" checked/);
+  assert.match(form, /name="stepPercent" value="20"/);
+  assert.match(form, /name="gapDays" value="2"/);
+  const bad = await post('/bids/new', { account: '123', name: ' ', kind: 'bids', increase: 'x', decrease: 'once', stepPercent: '0', gapDays: '2.5', csv: 'URL,New bid\nx,1' });
+  assert.equal(bad.status, 400);
+  const text = await bad.text();
+  for (const expected of ['Ad account: a Google Ads account ID has 10 digits.', 'Job name: give the job a name.', 'Bids going up: choose', 'Largest step: &quot;0&quot; is not a percentage', 'Days between steps: &quot;2.5&quot; is not a whole number', 'File: no &quot;Current bid&quot; column in the first row.']) assert.ok(text.includes(expected), expected);
+  assert.match(text, /name="account" value="123"/, 'what was typed is kept');
+  assert.equal((await post('/bids/new', { ...BID_FORM, csv: '' })).status, 400);
+  assert.equal((await post('/bids/new', { ...BID_FORM, kind: 'other', csv: 'Final URL\nx' })).status, 400);
+  assert.equal((await app.pool.query('SELECT COUNT(*)::int AS n FROM bid_jobs')).rows[0].n, 0);
+  // A pause list does not need the bid options.
+  const pause = await post('/bids/new', { account: '197-000-0000', name: 'Pause list', kind: 'pause', csv: `Final URL\n${B('a')}` });
+  assert.equal(pause.status, 303);
+  const created = await post('/bids/new', { ...BID_FORM, csv: `Final URL,Current bid,New bid\n${B('a')},3,4` });
+  assert.equal(created.status, 303);
+  const path = created.headers.get('location')!;
+  assert.match(path, /^\/bids\/\d+$/);
+  const waiting = await (await get(path)).text();
+  assert.match(waiting, /Reading the account/);
+  assert.match(waiting, /id="auto-update" data-working="1"/);
+  assert.equal(ads.calls.length + ads.queries.length, 0, 'the dashboard itself never talks to Google Ads');
+});
+
+test('a bid job from start to end: preview, a refused Apply, decisions, steps, the report and the log', async () => {
+  const { app, ads, get, post, login, ticks } = await start();
+  await login();
+  const single = ads.addAccountCampaign({ name: 'Single', limit: 2, groups: [{ name: 'g', ads: [B('single')] }] });
+  const shared = ads.addAccountCampaign({ name: 'Shared & Co', limit: 3, groups: [{ name: 'g', ads: [B('a'), B('b')] }] });
+  const both = ads.addAccountCampaign({ name: 'Both', limit: 3, groups: [{ name: 'g', ads: [B('x'), B('y')] }] });
+  ads.addAccountCampaign({ name: 'tCPA', strategy: 'target_cpa', groups: [{ name: 'g', ads: [B('t')] }] });
+  const csv = ['Final URL,Current bid,New bid', `${B('single')},2,5`, `${B('a')},3.5,2`, `${B('x')},3,4`, `${B('y')},3,2.5`, `${B('t')},3,4`, `${B('nowhere')},3,4`, 'not a url,3,4'].join('\n');
+  const path = (await post('/bids/new', { ...BID_FORM, csv })).headers.get('location')!;
+  await ticks(1);
+  let page = await (await get(path)).text();
+  assert.match(page, /Preview: nothing has been changed/);
+  assert.match(page, /3 changes proposed for 7 rows of the file; 2 need your decision/);
+  assert.match(page, /Needs your decision <span[^>]*>\(2\)/);
+  assert.match(page, /Ready <span[^>]*>\(1\)/);
+  assert.match(page, /6 steps over 10 days: 2\.40 → 2\.88 → 3\.46 → 4\.15 → 4\.98 → 5\.00/);
+  assert.match(page, /1 other URL with an enabled ad shares this campaign&#39;s limit: the change moves it too\./);
+  assert.match(page, /The file says the current bid is 3\.50; in Google Ads it is 3\.00\./);
+  assert.match(page, /The file gives different new bids \(2\.50, 4\.00\) for URLs under this one bid\./);
+  assert.match(page, /Shared &amp; Co/, 'names are escaped');
+  assert.match(page, /Rows nothing is done for <span[^>]*>\(3\)/);
+  assert.match(page, /&quot;tCPA&quot;: not changed, its bid strategy is Target CPA/);
+  assert.match(page, /not found: no ad in the account shows this URL/);
+  assert.match(page, /the URL is not a web address/);
+  const ids = [...page.matchAll(/name="d_(\d+)"/g)].map((m) => m[1]);
+  assert.equal(ids.length, 2);
+  const conflictId = page.match(/name="c_(\d+)"/)![1];
+  const sharedId = ids.find((id) => id !== conflictId)!;
+
+  // Apply without decisions: refused, the reasons shown, nothing changed.
+  const refused = await post(`${path}/action`, { action: 'apply' });
+  assert.equal(refused.status, 400);
+  assert.match(await refused.text(), /Not applied\.[\s\S]*2 flagged changes still need your decision/);
+  const noBid = await post(`${path}/action`, { action: 'apply', [`d_${sharedId}`]: 'skip', [`d_${conflictId}`]: 'apply' });
+  assert.match(await noBid.text(), /&quot;Both&quot;: choose which new bid to use\./);
+  await ticks(2);
+  assert.equal(ads.calls.length, 0);
+
+  const applied = await post(`${path}/action`, { action: 'apply', [`d_${sharedId}`]: 'skip', [`d_${conflictId}`]: 'apply', [`c_${conflictId}`]: '4000000' });
+  assert.equal(applied.status, 303);
+  assert.match(decodeURIComponent(applied.headers.get('location')!), /Applied\. The worker makes the changes within about a minute/);
+  assert.equal(ads.calls.length, 0, 'Apply on the dashboard sends nothing itself');
+  await ticks(1);
+  assert.deepEqual([ads.limitOf(single.id), ads.limitOf(shared.id), ads.limitOf(both.id)], [2.4, 3, 3.6], 'up in steps: one step each; the skipped one untouched');
+  page = await (await get(path)).text();
+  assert.match(page, /In progress/);
+  assert.match(page, /0 done · 2 on their way · 1 not changed/);
+  assert.match(page, /you chose to skip it/);
+  assert.match(page, /Stop this job/);
+  assert.doesNotMatch(page, /Delete this job/, 'a job in progress cannot be deleted');
+  assert.match(decodeURIComponent((await post(`${path}/action`, { action: 'delete' })).headers.get('location')!), /Nothing changed: stop the job first/);
+  // Applying twice is refused.
+  assert.match(await (await post(`${path}/action`, { action: 'apply' })).text(), /This job is not waiting for your approval/);
+
+  const report = parseCsv(await (await get(`${path}/report.csv`)).text());
+  assert.deepEqual(report[0], ['Row', 'Final URL', 'Current bid (file)', 'New bid (file)', 'Where', 'What', 'Bid before', 'Bid set', 'Target bid', 'Steps made', 'State', 'Note']);
+  assert.deepEqual(report[1], ['2', B('single'), '2.00', '5.00', 'Single', "campaign's maximum CPC bid limit", '2.00', '2.40', '5.00', '1', 'On its way', '']);
+  assert.deepEqual(report[2].slice(10), ['Not changed', 'you chose to skip it']);
+  assert.deepEqual(report.at(-1)!.slice(10), ['Nothing done', 'the URL is not a web address']);
+  assert.equal(report.length, 8, 'every row of the file is in the report');
+  const logCsv = parseCsv(await (await get(`${path}/log.csv`)).text());
+  assert.deepEqual(logCsv.slice(1).map((l) => l.slice(1)), [['Single', "campaign's maximum CPC bid limit", '2.00', '2.40', 'set: step 1 towards 5.00'], ['Both', "campaign's maximum CPC bid limit", '3.00', '3.60', 'set: step 1 towards 4.00']]);
+
+  // Stop: no further step.
+  const stopped = await post(`${path}/action`, { action: 'stop' });
+  assert.match(decodeURIComponent(stopped.headers.get('location')!), /Stopped\. 2 changes will not be finished/);
+  await app.pool.query("UPDATE bid_targets SET next_at = now() - interval '1 minute' WHERE next_at IS NOT NULL");
+  await ticks(2);
+  assert.deepEqual([ads.limitOf(single.id), ads.limitOf(both.id)], [2.4, 3.6]);
+  page = await (await get(path)).text();
+  assert.match(page, /the job was stopped by you/);
+  assert.match(page, /2 need a look/);
+  const list = await (await get('/bids')).text();
+  assert.match(list, /Revenue list/);
+  assert.match(list, /Stopped/);
+  assert.match(list, /1970000000|197-000-0000/);
+  const deleted = await post(`${path}/action`, { action: 'delete' });
+  assert.match(decodeURIComponent(deleted.headers.get('location')!), /Job "Revenue list" deleted from the list/);
+  assert.equal((await get(path)).status, 404);
+  assert.equal((await app.pool.query('SELECT COUNT(*)::int AS n FROM bid_log')).rows[0].n, 4, 'the change log outlives the job');
+});
+
+test('pause and turn on through the dashboard; "Read again" for an account; a job whose account cannot be read says so', async () => {
+  const { ads, get, post, login, ticks } = await start();
+  await login();
+  const c = ads.addAccountCampaign({ name: 'Only', limit: 2, groups: [{ name: 'g', ads: [B('only')] }] });
+  const pausePath = (await post('/bids/new', { account: '197-000-0000', name: 'Pause list', kind: 'pause', csv: `Final URL\n${B('only')}\n${B('nowhere')}` })).headers.get('location')!;
+  await ticks(1);
+  let page = await (await get(pausePath)).text();
+  assert.match(page, /1 change proposed for 2 rows of the file\./);
+  assert.match(page, /pause the campaign/);
+  assert.doesNotMatch(page, /Bid now/);
+  assert.equal((await post(`${pausePath}/action`, { action: 'apply' })).status, 303);
+  await ticks(1);
+  assert.equal(ads.campaignOf(c.id).fields.status, 3);
+  page = await (await get(pausePath)).text();
+  assert.match(page, /1 done · 0 on their way/);
+  assert.match(page, /Delete this job/);
+  const onPath = (await post('/bids/new', { account: '197-000-0000', name: 'On list', kind: 'enable', csv: `Final URL\n${B('only')}` })).headers.get('location')!;
+  await ticks(1);
+  assert.match(await (await get(onPath)).text(), /enable the campaign/);
+  await post(`${onPath}/action`, { action: 'apply' });
+  await ticks(1);
+  assert.equal(ads.campaignOf(c.id).fields.status, 2);
+
+  let list = await (await get('/bids')).text();
+  assert.match(list, /197-000-0000/);
+  assert.match(list, /Read again/);
+  assert.equal((await post('/bids/sync', { account: 'abc' })).status, 400);
+  const asked = await post('/bids/sync', { account: '197-000-0000' });
+  assert.match(decodeURIComponent(asked.headers.get('location')!), /Account 197-000-0000 will be read within about a minute/);
+  list = await (await get('/bids')).text();
+  assert.match(list, /reading within a minute/);
+  const queries = ads.queries.length;
+  await ticks(1);
+  assert.equal(ads.queries.length - queries, 2);
+
+  const { AdsError } = await import('../src/ads.ts');
+  ads.query = async () => {
+    throw new AdsError([{ index: undefined, message: 'The customer is not enabled.', code: 'authorization_error.24' }], 'x');
+  };
+  const badPath = (await post('/bids/new', { account: '938-000-0000', name: 'Wrong account', kind: 'pause', csv: `Final URL\n${B('only')}` })).headers.get('location')!;
+  await ticks(1);
+  page = await (await get(badPath)).text();
+  assert.match(page, /The job could not be prepared/);
+  assert.match(page, /The account could not be read: authorization_error\.24: The customer is not enabled\./);
+});

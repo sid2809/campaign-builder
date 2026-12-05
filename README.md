@@ -150,3 +150,55 @@ When the reserve is added:
   campaigns still go first). "Back to automatic" undoes it for what is not added yet.
 - A stopped run adds nothing. A reserve keyword Google rejects is left out with the reason, in the report's
   last column ("Reserve keywords"). A run is not done while it has reserve keywords to add.
+
+## Bids: change bids, pause or turn on ads by URL
+
+The **Bids** page takes a file of URLs (from the revenue team) for one account. A job goes through four steps;
+nothing reaches Google Ads before step 3.
+
+1. **The account is read** by the worker: which ad shows which URL, and where that ad's bid lives. Two queries
+   (2 of Google's daily operations) however many ads the account has. The result is stored per account
+   (`url_map`) and replaced at every read.
+2. **Preview.** The file's URLs are matched and every change is listed. A URL is compared with the ads' final
+   URLs ignoring http/https, "www.", a final "/" and anything after "?"; letter case in the path matters.
+3. **You press Apply.** Flagged changes need Apply or Skip from you first.
+4. **The worker makes the changes** (one operation each, plus 1 to 3 queries to read the live values first)
+   and logs each one. The log can be downloaded and outlives its job.
+
+File formats (CSV, other columns are ignored):
+
+- Bid changes: `Final URL, Current bid, New bid`. Bids as plain numbers in the account's currency.
+- Pause list and turn-on list: `Final URL`.
+
+Where a bid is changed:
+
+- Maximize Clicks campaign: the campaign's maximum CPC bid limit.
+- Manual CPC campaign: the ad group's default bid.
+- Left alone and listed with the reason: other bid strategies, a shared (portfolio) strategy, a Maximize
+  Clicks campaign without a limit, a Manual CPC ad group without a default bid, a URL no ad shows.
+
+You are asked (Apply or Skip per change) when:
+
+- other URLs with an enabled ad share the bid (the change moves them too);
+- the file's current bid is not the bid in Google Ads;
+- the file gives different new bids for URLs under one bid (you pick the bid);
+- a URL is in more than one place in the account;
+- keywords of a Manual CPC ad group have a bid of their own (the change does not touch those).
+
+At once or in steps, chosen per job and separately for bids going up and going down:
+
+- In steps: each step changes the bid by at most the percentage you set (default 20%) of the bid at that
+  moment, with the days you set between steps (default 2). 2 to 5 at 20% is 2.40, 2.88, 3.46, 4.15, 4.98, 5.00.
+- Before every step the live bid is read. If it is not the bid this tool last set, the change stops and is
+  flagged; nothing is overwritten.
+- A newer job for the same campaign or ad group replaces the older one that is still on its way and carries
+  on from the bid it had reached.
+
+Pause and turn on:
+
+- The ad of the URL is paused. The campaign's only ad: the campaign is paused instead, the ad is left as it
+  is. Every ad of a campaign on the list: the ads and the campaign are paused.
+- What is already paused is left alone and not remembered as paused by this tool.
+- Turn on enables exactly what a Pause job of this tool paused (`tool_paused`). One URL of a fully paused
+  campaign turns on its ad and the campaign; the other ads stay paused. A URL this tool did not pause:
+  nothing is done and the job says so.

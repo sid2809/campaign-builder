@@ -209,7 +209,7 @@ export function page(title: string, active: string, body: string, signedIn = tru
 <style>${CSS}</style></head><body>
 ${
   signedIn
-    ? `<header><div class="top"><a class="brand" href="/" aria-label="${APP_NAME}, home" style="padding:0">${brand()}</a><nav>${link('/', 'Runs', 'runs')}${link('/domains', 'Domains', 'domains')}${link('/speed', 'Speed', 'speed')}${link('/runs/new', 'New run', 'new')}</nav>
+    ? `<header><div class="top"><a class="brand" href="/" aria-label="${APP_NAME}, home" style="padding:0">${brand()}</a><nav>${link('/', 'Runs', 'runs')}${link('/domains', 'Domains', 'domains')}${link('/bids', 'Bids', 'bids')}${link('/speed', 'Speed', 'speed')}${link('/runs/new', 'New run', 'new')}</nav>
 <details class="menu"><summary class="iconbtn" aria-label="Appearance and sign out">${icon('sliders', 18)}</summary><div class="pop" style="width:270px">
 <div class="cap">Appearance</div><div class="seg" role="group" aria-label="Theme"><button type="button" data-set-theme="light">Light</button><button type="button" data-set-theme="dark">Dark</button><button type="button" data-set-theme="system">System</button></div>
 <hr><form method="post" action="/logout"><button>${icon('out', 18)}<span><b>Sign out</b></span></button></form></div></details></div></header>

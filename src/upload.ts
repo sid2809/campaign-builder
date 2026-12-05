@@ -30,7 +30,7 @@ export class QuotaReached extends Error {}
 // daily limit is used up; then every run waits until the time Google gives, and carries on.
 // The refused request created nothing (a request is all or nothing) and uses none of a campaign's tries.
 export const QUOTA_HITS_KEPT = 50;
-export async function googleQuotaExhausted(app: AppDb, error: AdsError, runId: number): Promise<QuotaReached> {
+export async function googleQuotaExhausted(app: AppDb, error: AdsError, who: number | string): Promise<QuotaReached> {
   const now = new Date();
   const until = new Date(now.getTime() + quotaRetrySeconds(error) * 1000);
   await app.setSetting('google_quota_until', until.toISOString());
@@ -43,7 +43,7 @@ export async function googleQuotaExhausted(app: AppDb, error: AdsError, runId: n
   }
   hits.push(now.toISOString());
   await app.setSetting('google_quota_hits', JSON.stringify(hits.slice(-QUOTA_HITS_KEPT)));
-  log(`run ${runId}: Google refused a request: the daily limit is used up. Waiting until ${until.toISOString()}`);
+  log(`${typeof who === 'number' ? `run ${who}` : who}: Google refused a request: the daily limit is used up. Waiting until ${until.toISOString()}`);
   return new QuotaReached(`Google's daily API limit for the developer token is used up (shared with other tools on it). Resuming at ${until.toISOString()}`);
 }
 
